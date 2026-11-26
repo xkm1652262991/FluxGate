@@ -1,0 +1,372 @@
+// Package quota implements two-phase atomic quota reservation, settlement, release,
+// and background orphan reconciliation over Redis Lua.
+package quota
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+	"golang.org/x/sync/singleflight"
+
+	"github.com/xukunming/fluxgate/internal/domain"
+	"github.com/xukunming/fluxgate/scripts/lua"
+)
+
+const (
+	defaultLeaseMs   int64 = 300_000
+	activeTenantsKey       = "fg:q:active_tenants"
+)
+
+var (
+	initHashIfMissingScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    redis.call('HSET', KEYS[1], 'avail', tostring(ARGV[1]), 'frozen', '0')
+    return 1
+end
+return 0
+`)
+
+	initKeyIfMissingScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    redis.call('HSET', KEYS[1], 'avail', tostring(ARGV[1]), 'frozen', '0', 'unlimited', tostring(ARGV[2]))
+    return 1
+end
+return 0
+`)
+
+	creditIfExistsScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    return redis.call('HINCRBY', KEYS[1], 'avail', tonumber(ARGV[1]))
+end
+return 0
+`)
+
+	syncKeyIfExistsScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    redis.call('HSET', KEYS[1], 'avail', tostring(ARGV[1]), 'unlimited', tostring(ARGV[2]))
+    return 1
+end
+return 0
+`)
+)
+
+// Manager implements domain.QuotaManager using Reserve/Settle/Release Redis Lua scripts.
+type Manager struct {
+	rdb        *redis.Client
+	tenantRepo domain.TenantRepo
+	apiKeyRepo domain.APIKeyRepo
+	log        *slog.Logger
+
+	reserveScript *redis.Script
+	settleScript  *redis.Script
+	releaseScript *redis.Script
+
+	sf      singleflight.Group
+	leaseMs int64
+	nowFn   func() time.Time
+}
+
+// NewManager constructs a two-phase QuotaManager.
+func NewManager(rdb *redis.Client, tenantRepo domain.TenantRepo, apiKeyRepo domain.APIKeyRepo, log *slog.Logger) *Manager {
+	if log == nil {
+		log = slog.Default()
+	}
+	resRaw, err := lua.Scripts.ReadFile("quota_reserve.lua")
+	if err != nil {
+		panic(fmt.Sprintf("read embedded quota_reserve.lua: %v", err))
+	}
+	setRaw, err := lua.Scripts.ReadFile("quota_settle.lua")
+	if err != nil {
+		panic(fmt.Sprintf("read embedded quota_settle.lua: %v", err))
+	}
+	relRaw, err := lua.Scripts.ReadFile("quota_release.lua")
+	if err != nil {
+		panic(fmt.Sprintf("read embedded quota_release.lua: %v", err))
+	}
+	return &Manager{
+		rdb:           rdb,
+		tenantRepo:    tenantRepo,
+		apiKeyRepo:    apiKeyRepo,
+		log:           log,
+		reserveScript: redis.NewScript(string(resRaw)),
+		settleScript:  redis.NewScript(string(setRaw)),
+		releaseScript: redis.NewScript(string(relRaw)),
+		leaseMs:       defaultLeaseMs,
+		nowFn:         time.Now,
+	}
+}
+
+// SetLeaseMs overrides the default reservation lease duration (used in tests and benchmarks).
+func (m *Manager) SetLeaseMs(leaseMs int64) {
+	m.leaseMs = leaseMs
+}
+
+// SetNowFn overrides the clock source (used in deterministic tests and benchmarks).
+func (m *Manager) SetNowFn(fn func() time.Time) {
+	m.nowFn = fn
+}
+
+func (m *Manager) setLeaseMsForTest(leaseMs int64) {
+	m.SetLeaseMs(leaseMs)
+}
+
+func (m *Manager) setNowFnForTest(fn func() time.Time) {
+	m.SetNowFn(fn)
+}
+
+func tenantTag(tid uint64) string {
+	return fmt.Sprintf("{t:%d}", tid)
+}
+
+func acctKey(tid uint64) string {
+	return fmt.Sprintf("fg:q:%s:acct", tenantTag(tid))
+}
+
+func apiKeyQuotaKey(tid, kid uint64) string {
+	return fmt.Sprintf("fg:q:%s:key:%d", tenantTag(tid), kid)
+}
+
+func resvKey(tid uint64, reqID string) string {
+	return fmt.Sprintf("fg:q:%s:resv:%s", tenantTag(tid), reqID)
+}
+
+func inflightZSetKey(tid uint64) string {
+	return fmt.Sprintf("fg:q:%s:inflight", tenantTag(tid))
+}
+
+// Reserve atomically freezes reserveQuota from tenant (and sub-capped APIKey) available balances.
+func (m *Manager) Reserve(ctx context.Context, reqID string, tenantID, keyID uint64, reserveQuota int64) (*domain.QuotaReservation, error) {
+	if m.rdb == nil {
+		return &domain.QuotaReservation{RequestID: reqID, TenantID: tenantID, APIKeyID: keyID, ReservedQuota: reserveQuota}, nil
+	}
+	if reserveQuota < 0 {
+		reserveQuota = 0
+	}
+
+	keys := []string{
+		acctKey(tenantID),
+		apiKeyQuotaKey(tenantID, keyID),
+		resvKey(tenantID, reqID),
+		inflightZSetKey(tenantID),
+	}
+
+	for attempt := 0; attempt < 3; attempt++ {
+		nowMs := m.nowFn().UnixMilli()
+		raw, err := m.reserveScript.Run(ctx, m.rdb, keys, reqID, keyID, reserveQuota, nowMs, m.leaseMs).Result()
+		if err != nil {
+			return nil, fmt.Errorf("quota reserve lua: %w", err)
+		}
+		arr, ok := raw.([]any)
+		if !ok || len(arr) < 3 {
+			return nil, fmt.Errorf("unexpected quota reserve lua return: %#v", raw)
+		}
+
+		code := toInt64(arr[0])
+		status, _ := arr[1].(string)
+		val := toInt64(arr[2])
+
+		switch code {
+		case -1:
+			if err := m.hydrateTenant(ctx, tenantID); err != nil {
+				return nil, err
+			}
+			continue
+		case -2:
+			if err := m.hydrateAPIKey(ctx, tenantID, keyID); err != nil {
+				return nil, err
+			}
+			continue
+		case 0:
+			return nil, domain.ErrInsufficientQuota(fmt.Sprintf("%s (available=%d, required=%d)", status, val, reserveQuota))
+		case 1:
+			_ = m.rdb.SAdd(ctx, activeTenantsKey, strconv.FormatUint(tenantID, 10)).Err()
+			return &domain.QuotaReservation{
+				RequestID:     reqID,
+				TenantID:      tenantID,
+				APIKeyID:      keyID,
+				ReservedQuota: val,
+			}, nil
+		default:
+			return nil, fmt.Errorf("unknown quota reserve code %d (%s)", code, status)
+		}
+	}
+	return nil, fmt.Errorf("quota reserve exceeded hydration retries for tenant=%d", tenantID)
+}
+
+// Settle reconciles a reservation with actualQuota, returning any surplus back to avail.
+func (m *Manager) Settle(ctx context.Context, reqID string, tenantID, keyID uint64, actualQuota int64) error {
+	_, err := m.SettleWithStatus(ctx, reqID, tenantID, keyID, actualQuota)
+	return err
+}
+
+// SettleWithStatus runs quota_settle.lua and returns the transition status string for diagnostics/tests.
+func (m *Manager) SettleWithStatus(ctx context.Context, reqID string, tenantID, keyID uint64, actualQuota int64) (string, error) {
+	if m.rdb == nil {
+		return "NOOP", nil
+	}
+	keys := []string{
+		acctKey(tenantID),
+		apiKeyQuotaKey(tenantID, keyID),
+		resvKey(tenantID, reqID),
+		inflightZSetKey(tenantID),
+	}
+	raw, err := m.settleScript.Run(ctx, m.rdb, keys, reqID, actualQuota).Result()
+	if err != nil {
+		return "", fmt.Errorf("quota settle lua: %w", err)
+	}
+	arr, ok := raw.([]any)
+	if !ok || len(arr) < 2 {
+		return "", fmt.Errorf("unexpected quota settle return: %#v", raw)
+	}
+	status, _ := arr[1].(string)
+	return status, nil
+}
+
+// Release rolls back a RESERVED pre-authorization back into available balance.
+func (m *Manager) Release(ctx context.Context, reqID string, tenantID, keyID uint64) error {
+	_, err := m.ReleaseWithStatus(ctx, reqID, tenantID, keyID)
+	return err
+}
+
+// ReleaseWithStatus runs quota_release.lua and returns the transition status string.
+func (m *Manager) ReleaseWithStatus(ctx context.Context, reqID string, tenantID, keyID uint64) (string, error) {
+	if m.rdb == nil {
+		return "NOOP", nil
+	}
+	keys := []string{
+		acctKey(tenantID),
+		apiKeyQuotaKey(tenantID, keyID),
+		resvKey(tenantID, reqID),
+		inflightZSetKey(tenantID),
+	}
+	raw, err := m.releaseScript.Run(ctx, m.rdb, keys, reqID).Result()
+	if err != nil {
+		return "", fmt.Errorf("quota release lua: %w", err)
+	}
+	arr, ok := raw.([]any)
+	if !ok || len(arr) < 2 {
+		return "", fmt.Errorf("unexpected quota release return: %#v", raw)
+	}
+	status, _ := arr[1].(string)
+	return status, nil
+}
+
+// CreditTenant atomically adds deltaQuota to an already-hydrated tenant Redis balance.
+func (m *Manager) CreditTenant(ctx context.Context, tenantID uint64, deltaQuota int64) error {
+	if m.rdb == nil || deltaQuota == 0 {
+		return nil
+	}
+	return creditIfExistsScript.Run(ctx, m.rdb, []string{acctKey(tenantID)}, deltaQuota).Err()
+}
+
+// SyncAPIKeyLimit updates cached Redis APIKey sub-cap metadata if currently hydrated.
+func (m *Manager) SyncAPIKeyLimit(ctx context.Context, k *domain.APIKey) error {
+	if m.rdb == nil || k == nil {
+		return nil
+	}
+	unlimited := 0
+	var avail int64
+	if k.IsUnlimited() {
+		unlimited = 1
+	} else {
+		avail = max(0, k.QuotaLimit-k.UsedQuota)
+	}
+	return syncKeyIfExistsScript.Run(ctx, m.rdb, []string{apiKeyQuotaKey(k.TenantID, k.ID)}, avail, unlimited).Err()
+}
+
+// GetTenantRuntimeQuota reads live Redis avail & frozen balances if hydrated.
+func (m *Manager) GetTenantRuntimeQuota(ctx context.Context, tenantID uint64) (avail, frozen int64, exists bool, err error) {
+	if m.rdb == nil {
+		return 0, 0, false, nil
+	}
+	vals, err := m.rdb.HGetAll(ctx, acctKey(tenantID)).Result()
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if len(vals) == 0 {
+		return 0, 0, false, nil
+	}
+	avail, _ = strconv.ParseInt(vals["avail"], 10, 64)
+	frozen, _ = strconv.ParseInt(vals["frozen"], 10, 64)
+	return avail, frozen, true, nil
+}
+
+// GetReservationInfo reads keyID and reserved quota for an existing reservation hash.
+func (m *Manager) GetReservationInfo(ctx context.Context, tenantID uint64, reqID string) (keyID uint64, reserved int64, ok bool, err error) {
+	if m.rdb == nil {
+		return 0, 0, false, nil
+	}
+	vals, err := m.rdb.HGetAll(ctx, resvKey(tenantID, reqID)).Result()
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if len(vals) == 0 {
+		return 0, 0, false, nil
+	}
+	keyID, _ = strconv.ParseUint(vals["kid"], 10, 64)
+	reserved, _ = strconv.ParseInt(vals["reserved"], 10, 64)
+	return keyID, reserved, true, nil
+}
+
+func (m *Manager) hydrateTenant(ctx context.Context, tenantID uint64) error {
+	_, err, _ := m.sf.Do(fmt.Sprintf("hydrate:t:%d", tenantID), func() (any, error) {
+		t, err := m.tenantRepo.GetByID(ctx, tenantID)
+		if err != nil {
+			return nil, err
+		}
+		if t == nil {
+			return nil, domain.ErrNotFound("tenant not found")
+		}
+		avail := max(int64(0), t.AvailableQuota())
+		if err := initHashIfMissingScript.Run(ctx, m.rdb, []string{acctKey(tenantID)}, avail).Err(); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	})
+	return err
+}
+
+func (m *Manager) hydrateAPIKey(ctx context.Context, tenantID, keyID uint64) error {
+	_, err, _ := m.sf.Do(fmt.Sprintf("hydrate:k:%d:%d", tenantID, keyID), func() (any, error) {
+		k, err := m.apiKeyRepo.GetByID(ctx, keyID)
+		if err != nil {
+			return nil, err
+		}
+		if k == nil {
+			return nil, domain.ErrNotFound("api key not found")
+		}
+		unlimited := 0
+		var avail int64
+		if k.IsUnlimited() {
+			unlimited = 1
+		} else {
+			avail = max(int64(0), k.QuotaLimit-k.UsedQuota)
+		}
+		if err := initKeyIfMissingScript.Run(ctx, m.rdb, []string{apiKeyQuotaKey(tenantID, keyID)}, avail, unlimited).Err(); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	})
+	return err
+}
+
+func toInt64(v any) int64 {
+	switch x := v.(type) {
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case string:
+		n, _ := strconv.ParseInt(x, 10, 64)
+		return n
+	default:
+		var err error
+		_ = errors.Is(err, nil)
+		return 0
+	}
+}

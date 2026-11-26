@@ -1,0 +1,726 @@
+// Package control implements JWT-authenticated management-plane REST APIs.
+package control
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/xukunming/fluxgate/internal/balancer"
+	"github.com/xukunming/fluxgate/internal/cache"
+	"github.com/xukunming/fluxgate/internal/config"
+	"github.com/xukunming/fluxgate/internal/domain"
+	"github.com/xukunming/fluxgate/internal/pkg/crypto"
+	"github.com/xukunming/fluxgate/internal/pkg/idgen"
+	"github.com/xukunming/fluxgate/internal/pkg/jwt"
+	"github.com/xukunming/fluxgate/internal/quota"
+)
+
+const adminTokenTTL = 24 * time.Hour
+
+// Handler serves /api/admin/* management endpoints.
+type Handler struct {
+	cfg         *config.Config
+	tenantRepo  domain.TenantRepo
+	apiKeyRepo  domain.APIKeyRepo
+	channelRepo domain.ChannelRepo
+	ledgerRepo  domain.LedgerRepo
+	cache       *cache.Manager
+	balancer    *balancer.Router
+	quotaMgr    *quota.Manager
+	aesKey      []byte
+}
+
+// NewHandler creates a control-plane Handler.
+func NewHandler(
+	cfg *config.Config,
+	tenantRepo domain.TenantRepo,
+	apiKeyRepo domain.APIKeyRepo,
+	channelRepo domain.ChannelRepo,
+	ledgerRepo domain.LedgerRepo,
+	cacheMgr *cache.Manager,
+	bal *balancer.Router,
+	quotaMgr *quota.Manager,
+	aesKey []byte,
+) *Handler {
+	return &Handler{
+		cfg:         cfg,
+		tenantRepo:  tenantRepo,
+		apiKeyRepo:  apiKeyRepo,
+		channelRepo: channelRepo,
+		ledgerRepo:  ledgerRepo,
+		cache:       cacheMgr,
+		balancer:    bal,
+		quotaMgr:    quotaMgr,
+		aesKey:      aesKey,
+	}
+}
+
+// RegisterRoutes attaches all control-plane endpoints to mux.
+func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /api/admin/auth/login", h.handleLogin)
+
+	mux.HandleFunc("GET /api/admin/tenants", h.withAdminAuth(h.handleListTenants))
+	mux.HandleFunc("POST /api/admin/tenants", h.withAdminAuth(h.handleCreateTenant))
+	mux.HandleFunc("PATCH /api/admin/tenants/{id}", h.withAdminAuth(h.handleUpdateTenant))
+	mux.HandleFunc("POST /api/admin/tenants/{id}/grant", h.withAdminAuth(h.handleGrantTenantQuota))
+
+	mux.HandleFunc("GET /api/admin/api-keys", h.withAdminAuth(h.handleListAPIKeys))
+	mux.HandleFunc("POST /api/admin/api-keys", h.withAdminAuth(h.handleCreateAPIKey))
+	mux.HandleFunc("PATCH /api/admin/api-keys/{id}", h.withAdminAuth(h.handleUpdateAPIKey))
+	mux.HandleFunc("DELETE /api/admin/api-keys/{id}", h.withAdminAuth(h.handleDeleteAPIKey))
+
+	mux.HandleFunc("GET /api/admin/channels", h.withAdminAuth(h.handleListChannels))
+	mux.HandleFunc("GET /api/admin/channels/runtime-stats", h.withAdminAuth(h.handleChannelRuntimeStats))
+	mux.HandleFunc("POST /api/admin/channels", h.withAdminAuth(h.handleCreateChannel))
+	mux.HandleFunc("PATCH /api/admin/channels/{id}", h.withAdminAuth(h.handleUpdateChannel))
+	mux.HandleFunc("DELETE /api/admin/channels/{id}", h.withAdminAuth(h.handleDeleteChannel))
+	mux.HandleFunc("POST /api/admin/channels/{id}/reset-breaker", h.withAdminAuth(h.handleResetChannelBreaker))
+
+	mux.HandleFunc("GET /api/admin/logs", h.withAdminAuth(h.handleListLogs))
+	mux.HandleFunc("GET /api/admin/ledger", h.withAdminAuth(h.handleListLedger))
+	mux.HandleFunc("GET /api/admin/metrics/overview", h.withAdminAuth(h.handleMetricsOverview))
+}
+
+func (h *Handler) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		if !strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+			domain.ErrUnauthorized("missing admin bearer token").WriteJSON(w)
+			return
+		}
+		tok := strings.TrimSpace(auth[7:])
+		if _, err := jwt.Verify(tok, h.cfg.Security.JWTSecret); err != nil {
+			domain.ErrUnauthorized("invalid or expired admin token").WriteJSON(w)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
+		return
+	}
+	if body.Username != h.cfg.Security.AdminUsername || body.Password != h.cfg.Security.AdminPassword {
+		domain.ErrUnauthorized("invalid admin credentials").WriteJSON(w)
+		return
+	}
+	tok, exp, err := jwt.Sign(body.Username, h.cfg.Security.JWTSecret, adminTokenTTL)
+	if err != nil {
+		domain.ErrUpstreamFailure("failed to issue token", err).WriteJSON(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":      tok,
+		"expires_at": exp,
+		"username":   body.Username,
+	})
+}
+
+// --- Tenants ---
+
+type tenantView struct {
+	domain.Tenant
+	RuntimeAvailable *int64 `json:"runtime_available,omitempty"`
+	RuntimeFrozen    *int64 `json:"runtime_frozen,omitempty"`
+}
+
+func (h *Handler) handleListTenants(w http.ResponseWriter, r *http.Request) {
+	items, err := h.tenantRepo.List(r.Context())
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	views := make([]tenantView, 0, len(items))
+	for _, t := range items {
+		tv := tenantView{Tenant: t}
+		if h.quotaMgr != nil {
+			if avail, frozen, ok, qErr := h.quotaMgr.GetTenantRuntimeQuota(r.Context(), t.ID); qErr == nil && ok {
+				tv.RuntimeAvailable = &avail
+				tv.RuntimeFrozen = &frozen
+			}
+		}
+		views = append(views, tv)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": views})
+}
+
+func (h *Handler) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name        string `json:"name"`
+		TierGroup   string `json:"tier_group"`
+		TotalQuota  int64  `json:"total_quota"`
+		RPMLimit    int    `json:"rpm_limit"`
+		TPMLimit    int    `json:"tpm_limit"`
+		MaxInflight int    `json:"max_inflight"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
+		return
+	}
+	if strings.TrimSpace(body.Name) == "" {
+		domain.ErrInvalidRequest("tenant name is required", nil).WriteJSON(w)
+		return
+	}
+	t := &domain.Tenant{
+		Name:        strings.TrimSpace(body.Name),
+		TierGroup:   strings.TrimSpace(body.TierGroup),
+		Status:      domain.TenantStatusEnabled,
+		TotalQuota:  body.TotalQuota,
+		RPMLimit:    body.RPMLimit,
+		TPMLimit:    body.TPMLimit,
+		MaxInflight: body.MaxInflight,
+	}
+	if err := h.tenantRepo.Create(r.Context(), t); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, t)
+}
+
+func (h *Handler) handleUpdateTenant(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseUint64Path(w, r, "id")
+	if !ok {
+		return
+	}
+	existing, err := h.tenantRepo.GetByID(r.Context(), id)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if existing == nil {
+		domain.ErrNotFound("tenant not found").WriteJSON(w)
+		return
+	}
+
+	var body struct {
+		Name        *string `json:"name"`
+		TierGroup   *string `json:"tier_group"`
+		Status      *int8   `json:"status"`
+		RPMLimit    *int    `json:"rpm_limit"`
+		TPMLimit    *int    `json:"tpm_limit"`
+		MaxInflight *int    `json:"max_inflight"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
+		return
+	}
+	if body.Name != nil {
+		existing.Name = strings.TrimSpace(*body.Name)
+	}
+	if body.TierGroup != nil {
+		existing.TierGroup = strings.TrimSpace(*body.TierGroup)
+	}
+	if body.Status != nil {
+		existing.Status = *body.Status
+	}
+	if body.RPMLimit != nil && *body.RPMLimit > 0 {
+		existing.RPMLimit = *body.RPMLimit
+	}
+	if body.TPMLimit != nil && *body.TPMLimit > 0 {
+		existing.TPMLimit = *body.TPMLimit
+	}
+	if body.MaxInflight != nil && *body.MaxInflight > 0 {
+		existing.MaxInflight = *body.MaxInflight
+	}
+
+	if err := h.tenantRepo.Update(r.Context(), existing); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	h.cache.InvalidateTenant(r.Context(), existing.ID)
+	writeJSON(w, http.StatusOK, existing)
+}
+
+func (h *Handler) handleGrantTenantQuota(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseUint64Path(w, r, "id")
+	if !ok {
+		return
+	}
+	var body struct {
+		DeltaQuota int64  `json:"delta_quota"`
+		RequestID  string `json:"request_id"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
+		return
+	}
+	if body.DeltaQuota <= 0 {
+		domain.ErrInvalidRequest("delta_quota must be positive", nil).WriteJSON(w)
+		return
+	}
+	reqID := strings.TrimSpace(body.RequestID)
+	if reqID == "" {
+		reqID = idgen.NewUUIDv7()
+	}
+	if err := h.tenantRepo.GrantQuota(r.Context(), id, reqID, body.DeltaQuota); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if h.quotaMgr != nil {
+		_ = h.quotaMgr.CreditTenant(r.Context(), id, body.DeltaQuota)
+	}
+	h.cache.InvalidateTenant(r.Context(), id)
+	updated, err := h.tenantRepo.GetByID(r.Context(), id)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// --- API Keys ---
+
+func (h *Handler) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {
+	var tenantID uint64
+	if raw := strings.TrimSpace(r.URL.Query().Get("tenant_id")); raw != "" {
+		parsed, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			domain.ErrInvalidRequest("invalid tenant_id query parameter", err).WriteJSON(w)
+			return
+		}
+		tenantID = parsed
+	}
+	items, err := h.apiKeyRepo.List(r.Context(), tenantID)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		TenantID      uint64     `json:"tenant_id"`
+		Name          string     `json:"name"`
+		QuotaLimit    *int64     `json:"quota_limit"`
+		AllowedModels []string   `json:"allowed_models"`
+		RPMLimit      int        `json:"rpm_limit"`
+		TPMLimit      int        `json:"tpm_limit"`
+		MaxInflight   int        `json:"max_inflight"`
+		ExpiresAt     *time.Time `json:"expires_at"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
+		return
+	}
+	if body.TenantID == 0 || strings.TrimSpace(body.Name) == "" {
+		domain.ErrInvalidRequest("tenant_id and name are required", nil).WriteJSON(w)
+		return
+	}
+
+	rawKey, prefix, keyHash, err := crypto.GenerateAPIKey()
+	if err != nil {
+		domain.ErrUpstreamFailure("failed to generate API key", err).WriteJSON(w)
+		return
+	}
+
+	quotaLimit := int64(-1)
+	if body.QuotaLimit != nil {
+		quotaLimit = *body.QuotaLimit
+	}
+	k := &domain.APIKey{
+		TenantID:      body.TenantID,
+		Name:          strings.TrimSpace(body.Name),
+		KeyPrefix:     prefix,
+		KeyHash:       keyHash,
+		Status:        domain.APIKeyStatusEnabled,
+		QuotaLimit:    quotaLimit,
+		AllowedModels: body.AllowedModels,
+		RPMLimit:      body.RPMLimit,
+		TPMLimit:      body.TPMLimit,
+		MaxInflight:   body.MaxInflight,
+		ExpiresAt:     body.ExpiresAt,
+	}
+	if err := h.apiKeyRepo.Create(r.Context(), k); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	h.cache.InvalidateAPIKey(r.Context(), keyHash)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"raw_key": rawKey,
+		"api_key": k,
+	})
+}
+
+func (h *Handler) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseUint64Path(w, r, "id")
+	if !ok {
+		return
+	}
+	existing, err := h.apiKeyRepo.GetByID(r.Context(), id)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if existing == nil {
+		domain.ErrNotFound("api key not found").WriteJSON(w)
+		return
+	}
+
+	var body struct {
+		Name          *string    `json:"name"`
+		Status        *int8      `json:"status"`
+		QuotaLimit    *int64     `json:"quota_limit"`
+		AllowedModels []string   `json:"allowed_models"`
+		RPMLimit      *int       `json:"rpm_limit"`
+		TPMLimit      *int       `json:"tpm_limit"`
+		MaxInflight   *int       `json:"max_inflight"`
+		ExpiresAt     *time.Time `json:"expires_at"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
+		return
+	}
+	if body.Name != nil {
+		existing.Name = strings.TrimSpace(*body.Name)
+	}
+	if body.Status != nil {
+		existing.Status = *body.Status
+	}
+	if body.QuotaLimit != nil {
+		existing.QuotaLimit = *body.QuotaLimit
+	}
+	if body.AllowedModels != nil {
+		existing.AllowedModels = body.AllowedModels
+	}
+	if body.RPMLimit != nil && *body.RPMLimit > 0 {
+		existing.RPMLimit = *body.RPMLimit
+	}
+	if body.TPMLimit != nil && *body.TPMLimit > 0 {
+		existing.TPMLimit = *body.TPMLimit
+	}
+	if body.MaxInflight != nil && *body.MaxInflight > 0 {
+		existing.MaxInflight = *body.MaxInflight
+	}
+	if body.ExpiresAt != nil {
+		existing.ExpiresAt = body.ExpiresAt
+	}
+
+	if err := h.apiKeyRepo.Update(r.Context(), existing); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if h.quotaMgr != nil {
+		_ = h.quotaMgr.SyncAPIKeyLimit(r.Context(), existing)
+	}
+	h.cache.InvalidateAPIKey(r.Context(), existing.KeyHash)
+	writeJSON(w, http.StatusOK, existing)
+}
+
+func (h *Handler) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseUint64Path(w, r, "id")
+	if !ok {
+		return
+	}
+	existing, err := h.apiKeyRepo.GetByID(r.Context(), id)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if existing == nil {
+		domain.ErrNotFound("api key not found").WriteJSON(w)
+		return
+	}
+	if err := h.apiKeyRepo.Delete(r.Context(), id); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	h.cache.InvalidateAPIKey(r.Context(), existing.KeyHash)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+// --- Channels ---
+
+func (h *Handler) handleListChannels(w http.ResponseWriter, r *http.Request) {
+	items, err := h.channelRepo.List(r.Context())
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name         string            `json:"name"`
+		ProviderType string            `json:"provider_type"`
+		BaseURL      string            `json:"base_url"`
+		APIKey       string            `json:"api_key"`
+		Models       []string          `json:"models"`
+		ModelMapping map[string]string `json:"model_mapping"`
+		TierGroups   []string          `json:"tier_groups"`
+		Priority     int               `json:"priority"`
+		Weight       int               `json:"weight"`
+		Status       int8              `json:"status"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
+		return
+	}
+	if strings.TrimSpace(body.Name) == "" || strings.TrimSpace(body.BaseURL) == "" || len(body.Models) == 0 {
+		domain.ErrInvalidRequest("name, base_url, and models are required", nil).WriteJSON(w)
+		return
+	}
+	provider := strings.ToLower(strings.TrimSpace(body.ProviderType))
+	if provider == "" {
+		provider = "openai"
+	}
+	cipherKey, err := crypto.EncryptAESGCM(body.APIKey, h.aesKey)
+	if err != nil {
+		domain.ErrUpstreamFailure("failed to encrypt channel api key", err).WriteJSON(w)
+		return
+	}
+
+	ch := &domain.Channel{
+		Name:         strings.TrimSpace(body.Name),
+		ProviderType: provider,
+		BaseURL:      strings.TrimSpace(body.BaseURL),
+		APIKeyCipher: cipherKey,
+		Models:       body.Models,
+		ModelMapping: body.ModelMapping,
+		TierGroups:   body.TierGroups,
+		Priority:     body.Priority,
+		Weight:       body.Weight,
+		Status:       body.Status,
+	}
+	if err := h.channelRepo.Create(r.Context(), ch); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	h.cache.InvalidateRoutes(r.Context())
+	writeJSON(w, http.StatusCreated, ch)
+}
+
+func (h *Handler) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseUint64Path(w, r, "id")
+	if !ok {
+		return
+	}
+	existing, err := h.channelRepo.GetByID(r.Context(), id)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if existing == nil {
+		domain.ErrNotFound("channel not found").WriteJSON(w)
+		return
+	}
+
+	var body struct {
+		Name         *string           `json:"name"`
+		ProviderType *string           `json:"provider_type"`
+		BaseURL      *string           `json:"base_url"`
+		APIKey       *string           `json:"api_key"`
+		Models       []string          `json:"models"`
+		ModelMapping map[string]string `json:"model_mapping"`
+		TierGroups   []string          `json:"tier_groups"`
+		Priority     *int              `json:"priority"`
+		Weight       *int              `json:"weight"`
+		Status       *int8             `json:"status"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
+		return
+	}
+	if body.Name != nil {
+		existing.Name = strings.TrimSpace(*body.Name)
+	}
+	if body.ProviderType != nil {
+		existing.ProviderType = strings.ToLower(strings.TrimSpace(*body.ProviderType))
+	}
+	if body.BaseURL != nil {
+		existing.BaseURL = strings.TrimSpace(*body.BaseURL)
+	}
+	if body.APIKey != nil {
+		cipherKey, err := crypto.EncryptAESGCM(*body.APIKey, h.aesKey)
+		if err != nil {
+			domain.ErrUpstreamFailure("failed to encrypt channel api key", err).WriteJSON(w)
+			return
+		}
+		existing.APIKeyCipher = cipherKey
+	}
+	if body.Models != nil {
+		existing.Models = body.Models
+	}
+	if body.ModelMapping != nil {
+		existing.ModelMapping = body.ModelMapping
+	}
+	if body.TierGroups != nil {
+		existing.TierGroups = body.TierGroups
+	}
+	if body.Priority != nil {
+		existing.Priority = *body.Priority
+	}
+	if body.Weight != nil && *body.Weight > 0 {
+		existing.Weight = *body.Weight
+	}
+	if body.Status != nil {
+		existing.Status = *body.Status
+	}
+
+	if err := h.channelRepo.Update(r.Context(), existing); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	h.cache.InvalidateRoutes(r.Context())
+	writeJSON(w, http.StatusOK, existing)
+}
+
+func (h *Handler) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseUint64Path(w, r, "id")
+	if !ok {
+		return
+	}
+	if err := h.channelRepo.Delete(r.Context(), id); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	h.cache.InvalidateRoutes(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+func (h *Handler) handleResetChannelBreaker(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseUint64Path(w, r, "id")
+	if !ok {
+		return
+	}
+	if err := h.channelRepo.ResetBreaker(r.Context(), id); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if h.balancer != nil {
+		h.balancer.ResetChannel(id)
+	}
+	h.cache.InvalidateRoutes(r.Context())
+	ch, err := h.channelRepo.GetByID(r.Context(), id)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ch)
+}
+
+func (h *Handler) handleChannelRuntimeStats(w http.ResponseWriter, r *http.Request) {
+	if h.balancer == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+		return
+	}
+	stats, err := h.balancer.RuntimeStats(r.Context())
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": stats})
+}
+
+// --- Logs, Ledger & Metrics ---
+
+func (h *Handler) handleListLogs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	filter := domain.UsageLogFilter{
+		Limit: parsePositiveIntOrDefault(q.Get("limit"), 50),
+	}
+	if raw := strings.TrimSpace(q.Get("tenant_id")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			domain.ErrInvalidRequest("invalid tenant_id", err).WriteJSON(w)
+			return
+		}
+		filter.TenantID = v
+	}
+	if raw := strings.TrimSpace(q.Get("channel_id")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			domain.ErrInvalidRequest("invalid channel_id", err).WriteJSON(w)
+			return
+		}
+		filter.ChannelID = v
+	}
+	items, err := h.ledgerRepo.ListUsageLogs(r.Context(), filter)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) handleListLedger(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := parsePositiveIntOrDefault(q.Get("limit"), 50)
+	var tenantID uint64
+	if raw := strings.TrimSpace(q.Get("tenant_id")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			domain.ErrInvalidRequest("invalid tenant_id", err).WriteJSON(w)
+			return
+		}
+		tenantID = v
+	}
+	items, err := h.ledgerRepo.ListLedgerEntries(r.Context(), tenantID, limit)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) handleMetricsOverview(w http.ResponseWriter, r *http.Request) {
+	hours := parsePositiveIntOrDefault(r.URL.Query().Get("hours"), 24)
+	since := time.Now().UTC().Add(-time.Duration(hours) * time.Hour)
+	ov, err := h.ledgerRepo.AggregateOverview(r.Context(), since)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ov)
+}
+
+// --- Helpers ---
+
+func decodeJSON(r *http.Request, dst any) error {
+	return json.NewDecoder(io.LimitReader(r.Body, 2*1024*1024)).Decode(dst)
+}
+
+func parseUint64Path(w http.ResponseWriter, r *http.Request, name string) (uint64, bool) {
+	raw := strings.TrimSpace(r.PathValue(name))
+	id, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || id == 0 {
+		domain.ErrInvalidRequest("invalid path parameter "+name, err).WriteJSON(w)
+		return 0, false
+	}
+	return id, true
+}
+
+func parsePositiveIntOrDefault(raw string, def int) int {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n <= 0 {
+		return def
+	}
+	return n
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeRepoError(w http.ResponseWriter, err error) {
+	var gwErr *domain.GatewayError
+	if errors.As(err, &gwErr) {
+		gwErr.WriteJSON(w)
+		return
+	}
+	domain.ErrUpstreamFailure("repository error", err).WriteJSON(w)
+}
