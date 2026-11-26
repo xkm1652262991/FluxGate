@@ -1,0 +1,759 @@
+// Package memory provides a thread-safe in-memory implementation of all FluxGate repositories
+// for embedded development mode and automated integration testing.
+package memory
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/xukunming/fluxgate/internal/domain"
+)
+
+// Store implements TenantRepo, APIKeyRepo, ChannelRepo, and LedgerRepo in memory.
+type Store struct {
+	mu sync.RWMutex
+
+	nextTenantID  uint64
+	nextKeyID     uint64
+	nextChannelID uint64
+	nextAbilityID uint64
+	nextLedgerID  uint64
+	nextLogID     uint64
+
+	tenants   map[uint64]*domain.Tenant
+	apiKeys   map[uint64]*domain.APIKey
+	keyHashes map[string]uint64
+	channels  map[uint64]*domain.Channel
+	abilities []domain.ChannelAbility
+	ledger    []domain.QuotaLedgerEntry
+	usageLogs []domain.UsageLog
+
+	seenUsageReqs  map[string]struct{}
+	seenLedgerKeys map[string]struct{}
+}
+
+// NewStore creates an in-memory Store pre-seeded with the Default Workspace (100 USD = 50,000,000 micro_quota).
+func NewStore() *Store {
+	now := time.Now().UTC()
+	s := &Store{
+		nextTenantID:   2,
+		nextKeyID:      1,
+		nextChannelID:  1,
+		nextAbilityID:  1,
+		nextLedgerID:   2,
+		nextLogID:      1,
+		tenants:        make(map[uint64]*domain.Tenant),
+		apiKeys:        make(map[uint64]*domain.APIKey),
+		keyHashes:      make(map[string]uint64),
+		channels:       make(map[uint64]*domain.Channel),
+		seenUsageReqs:  make(map[string]struct{}),
+		seenLedgerKeys: make(map[string]struct{}),
+	}
+
+	s.tenants[1] = &domain.Tenant{
+		ID:          1,
+		Name:        "Default Workspace",
+		TierGroup:   "default",
+		Status:      domain.TenantStatusEnabled,
+		TotalQuota:  100 * domain.MicroQuotaPerUSD,
+		UsedQuota:   0,
+		RPMLimit:    600,
+		TPMLimit:    500000,
+		MaxInflight: 50,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	const seedReqID = "00000000-0000-7000-8000-000000000001"
+	s.ledger = append(s.ledger, domain.QuotaLedgerEntry{
+		ID:         1,
+		RequestID:  seedReqID,
+		TenantID:   1,
+		APIKeyID:   0,
+		EventType:  domain.LedgerEventGrant,
+		DeltaQuota: 100 * domain.MicroQuotaPerUSD,
+		CreatedAt:  now,
+	})
+	s.seenLedgerKeys[ledgerIdemKey(seedReqID, domain.LedgerEventGrant)] = struct{}{}
+	return s
+}
+
+func ledgerIdemKey(reqID string, eventType int8) string {
+	return fmt.Sprintf("%s:%d", reqID, eventType)
+}
+
+func cloneTenant(t *domain.Tenant) *domain.Tenant {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
+}
+
+func cloneAPIKey(k *domain.APIKey) *domain.APIKey {
+	if k == nil {
+		return nil
+	}
+	cp := *k
+	if k.AllowedModels != nil {
+		cp.AllowedModels = slices.Clone(k.AllowedModels)
+	}
+	if k.ExpiresAt != nil {
+		exp := *k.ExpiresAt
+		cp.ExpiresAt = &exp
+	}
+	return &cp
+}
+
+func cloneChannel(ch *domain.Channel) *domain.Channel {
+	if ch == nil {
+		return nil
+	}
+	cp := *ch
+	if ch.Models != nil {
+		cp.Models = slices.Clone(ch.Models)
+	}
+	if ch.TierGroups != nil {
+		cp.TierGroups = slices.Clone(ch.TierGroups)
+	}
+	if ch.ModelMapping != nil {
+		cp.ModelMapping = make(map[string]string, len(ch.ModelMapping))
+		for k, v := range ch.ModelMapping {
+			cp.ModelMapping[k] = v
+		}
+	}
+	return &cp
+}
+
+// --- TenantRepo ---
+
+func (s *Store) GetByID(_ context.Context, id uint64) (*domain.Tenant, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	t, ok := s.tenants[id]
+	if !ok {
+		return nil, nil
+	}
+	return cloneTenant(t), nil
+}
+
+func (s *Store) List(_ context.Context) ([]domain.Tenant, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]domain.Tenant, 0, len(s.tenants))
+	for _, t := range s.tenants {
+		out = append(out, *cloneTenant(t))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (s *Store) Create(_ context.Context, t *domain.Tenant) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	cp := cloneTenant(t)
+	cp.ID = s.nextTenantID
+	s.nextTenantID++
+	if cp.TierGroup == "" {
+		cp.TierGroup = "default"
+	}
+	if cp.Status == 0 {
+		cp.Status = domain.TenantStatusEnabled
+	}
+	if cp.RPMLimit <= 0 {
+		cp.RPMLimit = 600
+	}
+	if cp.TPMLimit <= 0 {
+		cp.TPMLimit = 500000
+	}
+	if cp.MaxInflight <= 0 {
+		cp.MaxInflight = 50
+	}
+	cp.CreatedAt = now
+	cp.UpdatedAt = now
+	s.tenants[cp.ID] = cp
+
+	if cp.TotalQuota > 0 {
+		reqID := fmt.Sprintf("tenant-init-%d", cp.ID)
+		s.ledger = append(s.ledger, domain.QuotaLedgerEntry{
+			ID:         s.nextLedgerID,
+			RequestID:  reqID,
+			TenantID:   cp.ID,
+			EventType:  domain.LedgerEventGrant,
+			DeltaQuota: cp.TotalQuota,
+			CreatedAt:  now,
+		})
+		s.nextLedgerID++
+		s.seenLedgerKeys[ledgerIdemKey(reqID, domain.LedgerEventGrant)] = struct{}{}
+	}
+	*t = *cloneTenant(cp)
+	return nil
+}
+
+func (s *Store) Update(_ context.Context, t *domain.Tenant) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.tenants[t.ID]
+	if !ok {
+		return domain.ErrNotFound("tenant not found")
+	}
+	if t.Name != "" {
+		cur.Name = t.Name
+	}
+	if t.TierGroup != "" {
+		cur.TierGroup = t.TierGroup
+	}
+	if t.Status != 0 {
+		cur.Status = t.Status
+	}
+	if t.RPMLimit > 0 {
+		cur.RPMLimit = t.RPMLimit
+	}
+	if t.TPMLimit > 0 {
+		cur.TPMLimit = t.TPMLimit
+	}
+	if t.MaxInflight > 0 {
+		cur.MaxInflight = t.MaxInflight
+	}
+	cur.UpdatedAt = time.Now().UTC()
+	*t = *cloneTenant(cur)
+	return nil
+}
+
+func (s *Store) GrantQuota(_ context.Context, tenantID uint64, requestID string, deltaQuota int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.tenants[tenantID]
+	if !ok {
+		return domain.ErrNotFound("tenant not found")
+	}
+	idem := ledgerIdemKey(requestID, domain.LedgerEventGrant)
+	if _, exists := s.seenLedgerKeys[idem]; exists {
+		return nil
+	}
+	now := time.Now().UTC()
+	cur.TotalQuota += deltaQuota
+	cur.UpdatedAt = now
+	s.ledger = append(s.ledger, domain.QuotaLedgerEntry{
+		ID:         s.nextLedgerID,
+		RequestID:  requestID,
+		TenantID:   tenantID,
+		EventType:  domain.LedgerEventGrant,
+		DeltaQuota: deltaQuota,
+		CreatedAt:  now,
+	})
+	s.nextLedgerID++
+	s.seenLedgerKeys[idem] = struct{}{}
+	return nil
+}
+
+// --- APIKeyRepo ---
+
+func (s *Store) GetByHash(_ context.Context, keyHash string) (*domain.APIKey, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	id, ok := s.keyHashes[keyHash]
+	if !ok {
+		return nil, nil
+	}
+	return cloneAPIKey(s.apiKeys[id]), nil
+}
+
+func (s *Store) getAPIKeyByIDLocked(id uint64) (*domain.APIKey, bool) {
+	k, ok := s.apiKeys[id]
+	return k, ok
+}
+
+// GetKeyByID satisfies APIKeyRepo.GetByID; implemented via explicit wrapper type or Store methods.
+// Note: TenantRepo.GetByID and ChannelRepo.GetByID share the method name GetByID,
+// so Store exposes TenantRepo(), APIKeyRepo(), ChannelRepo(), LedgerRepo() views cleanly.
+
+type tenantRepoView struct{ s *Store }
+type apiKeyRepoView struct{ s *Store }
+type channelRepoView struct{ s *Store }
+type ledgerRepoView struct{ s *Store }
+
+// TenantRepo returns the TenantRepo view over Store.
+func (s *Store) TenantRepo() domain.TenantRepo { return tenantRepoView{s: s} }
+
+// APIKeyRepo returns the APIKeyRepo view over Store.
+func (s *Store) APIKeyRepo() domain.APIKeyRepo { return apiKeyRepoView{s: s} }
+
+// ChannelRepo returns the ChannelRepo view over Store.
+func (s *Store) ChannelRepo() domain.ChannelRepo { return channelRepoView{s: s} }
+
+// LedgerRepo returns the LedgerRepo view over Store.
+func (s *Store) LedgerRepo() domain.LedgerRepo { return ledgerRepoView{s: s} }
+
+func (v tenantRepoView) GetByID(ctx context.Context, id uint64) (*domain.Tenant, error) {
+	return v.s.GetByID(ctx, id)
+}
+func (v tenantRepoView) List(ctx context.Context) ([]domain.Tenant, error) {
+	return v.s.List(ctx)
+}
+func (v tenantRepoView) Create(ctx context.Context, t *domain.Tenant) error {
+	return v.s.Create(ctx, t)
+}
+func (v tenantRepoView) Update(ctx context.Context, t *domain.Tenant) error {
+	return v.s.Update(ctx, t)
+}
+func (v tenantRepoView) GrantQuota(ctx context.Context, tenantID uint64, requestID string, deltaQuota int64) error {
+	return v.s.GrantQuota(ctx, tenantID, requestID, deltaQuota)
+}
+
+func (v apiKeyRepoView) GetByID(_ context.Context, id uint64) (*domain.APIKey, error) {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+	k, ok := v.s.getAPIKeyByIDLocked(id)
+	if !ok {
+		return nil, nil
+	}
+	return cloneAPIKey(k), nil
+}
+
+func (v apiKeyRepoView) GetByHash(ctx context.Context, keyHash string) (*domain.APIKey, error) {
+	return v.s.GetByHash(ctx, keyHash)
+}
+
+func (v apiKeyRepoView) List(_ context.Context, tenantID uint64) ([]domain.APIKey, error) {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+	out := make([]domain.APIKey, 0, len(v.s.apiKeys))
+	for _, k := range v.s.apiKeys {
+		if tenantID > 0 && k.TenantID != tenantID {
+			continue
+		}
+		out = append(out, *cloneAPIKey(k))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (v apiKeyRepoView) Create(_ context.Context, k *domain.APIKey) error {
+	v.s.mu.Lock()
+	defer v.s.mu.Unlock()
+	if _, ok := v.s.tenants[k.TenantID]; !ok {
+		return domain.ErrNotFound("tenant not found")
+	}
+	if _, dup := v.s.keyHashes[k.KeyHash]; dup {
+		return domain.ErrInvalidRequest("duplicate api key hash", nil)
+	}
+	now := time.Now().UTC()
+	cp := cloneAPIKey(k)
+	cp.ID = v.s.nextKeyID
+	v.s.nextKeyID++
+	if cp.Status == 0 {
+		cp.Status = domain.APIKeyStatusEnabled
+	}
+	if cp.RPMLimit <= 0 {
+		cp.RPMLimit = 120
+	}
+	if cp.TPMLimit <= 0 {
+		cp.TPMLimit = 100000
+	}
+	if cp.MaxInflight <= 0 {
+		cp.MaxInflight = 20
+	}
+	cp.CreatedAt = now
+	cp.UpdatedAt = now
+	v.s.apiKeys[cp.ID] = cp
+	v.s.keyHashes[cp.KeyHash] = cp.ID
+	*k = *cloneAPIKey(cp)
+	return nil
+}
+
+func (v apiKeyRepoView) Update(_ context.Context, k *domain.APIKey) error {
+	v.s.mu.Lock()
+	defer v.s.mu.Unlock()
+	cur, ok := v.s.apiKeys[k.ID]
+	if !ok {
+		return domain.ErrNotFound("api key not found")
+	}
+	if k.Name != "" {
+		cur.Name = k.Name
+	}
+	if k.Status != 0 {
+		cur.Status = k.Status
+	}
+	if k.QuotaLimit != 0 {
+		cur.QuotaLimit = k.QuotaLimit
+	}
+	if k.AllowedModels != nil {
+		cur.AllowedModels = slices.Clone(k.AllowedModels)
+	}
+	if k.RPMLimit > 0 {
+		cur.RPMLimit = k.RPMLimit
+	}
+	if k.TPMLimit > 0 {
+		cur.TPMLimit = k.TPMLimit
+	}
+	if k.MaxInflight > 0 {
+		cur.MaxInflight = k.MaxInflight
+	}
+	if k.ExpiresAt != nil {
+		exp := *k.ExpiresAt
+		cur.ExpiresAt = &exp
+	}
+	cur.UpdatedAt = time.Now().UTC()
+	*k = *cloneAPIKey(cur)
+	return nil
+}
+
+func (v apiKeyRepoView) Delete(_ context.Context, id uint64) error {
+	v.s.mu.Lock()
+	defer v.s.mu.Unlock()
+	cur, ok := v.s.apiKeys[id]
+	if !ok {
+		return domain.ErrNotFound("api key not found")
+	}
+	delete(v.s.keyHashes, cur.KeyHash)
+	delete(v.s.apiKeys, id)
+	return nil
+}
+
+// --- ChannelRepo ---
+
+func (s *Store) rebuildAbilitiesLocked() {
+	s.abilities = s.abilities[:0]
+	for _, ch := range s.channels {
+		groups := ch.TierGroups
+		if len(groups) == 0 {
+			groups = []string{"default"}
+		}
+		seen := make(map[string]struct{})
+		enabled := ch.Status == domain.ChannelStatusEnabled
+		for _, g := range groups {
+			for _, m := range ch.Models {
+				key := g + "\x00" + m
+				if _, ok := seen[key]; ok {
+					continue
+				}
+				seen[key] = struct{}{}
+				s.abilities = append(s.abilities, domain.ChannelAbility{
+					ID:        s.nextAbilityID,
+					TierGroup: g,
+					Model:     m,
+					ChannelID: ch.ID,
+					Enabled:   enabled,
+					Priority:  ch.Priority,
+					Weight:    ch.Weight,
+				})
+				s.nextAbilityID++
+			}
+		}
+	}
+	sort.Slice(s.abilities, func(i, j int) bool {
+		if s.abilities[i].Priority != s.abilities[j].Priority {
+			return s.abilities[i].Priority > s.abilities[j].Priority
+		}
+		return s.abilities[i].ChannelID < s.abilities[j].ChannelID
+	})
+}
+
+func (v channelRepoView) GetByID(_ context.Context, id uint64) (*domain.Channel, error) {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+	ch, ok := v.s.channels[id]
+	if !ok {
+		return nil, nil
+	}
+	return cloneChannel(ch), nil
+}
+
+func (v channelRepoView) List(_ context.Context) ([]domain.Channel, error) {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+	out := make([]domain.Channel, 0, len(v.s.channels))
+	for _, ch := range v.s.channels {
+		out = append(out, *cloneChannel(ch))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Priority != out[j].Priority {
+			return out[i].Priority > out[j].Priority
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (v channelRepoView) ListEnabledAbilities(_ context.Context) ([]domain.ChannelAbility, error) {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+	out := make([]domain.ChannelAbility, 0, len(v.s.abilities))
+	for _, ab := range v.s.abilities {
+		if ab.Enabled {
+			out = append(out, ab)
+		}
+	}
+	return out, nil
+}
+
+func (v channelRepoView) Create(_ context.Context, ch *domain.Channel) error {
+	v.s.mu.Lock()
+	defer v.s.mu.Unlock()
+	now := time.Now().UTC()
+	cp := cloneChannel(ch)
+	cp.ID = v.s.nextChannelID
+	v.s.nextChannelID++
+	if cp.Status == 0 {
+		cp.Status = domain.ChannelStatusEnabled
+	}
+	if cp.Weight <= 0 {
+		cp.Weight = 100
+	}
+	if len(cp.TierGroups) == 0 {
+		cp.TierGroups = []string{"default"}
+	}
+	cp.CreatedAt = now
+	cp.UpdatedAt = now
+	v.s.channels[cp.ID] = cp
+	v.s.rebuildAbilitiesLocked()
+	*ch = *cloneChannel(cp)
+	return nil
+}
+
+func (v channelRepoView) Update(_ context.Context, ch *domain.Channel) error {
+	v.s.mu.Lock()
+	defer v.s.mu.Unlock()
+	cur, ok := v.s.channels[ch.ID]
+	if !ok {
+		return domain.ErrNotFound("channel not found")
+	}
+	if ch.Name != "" {
+		cur.Name = ch.Name
+	}
+	if ch.ProviderType != "" {
+		cur.ProviderType = ch.ProviderType
+	}
+	if ch.BaseURL != "" {
+		cur.BaseURL = ch.BaseURL
+	}
+	if ch.APIKeyCipher != "" {
+		cur.APIKeyCipher = ch.APIKeyCipher
+	}
+	if ch.Models != nil {
+		cur.Models = slices.Clone(ch.Models)
+	}
+	if ch.ModelMapping != nil {
+		cur.ModelMapping = make(map[string]string, len(ch.ModelMapping))
+		for k, val := range ch.ModelMapping {
+			cur.ModelMapping[k] = val
+		}
+	}
+	if ch.TierGroups != nil {
+		cur.TierGroups = slices.Clone(ch.TierGroups)
+	}
+	cur.Priority = ch.Priority
+	if ch.Weight > 0 {
+		cur.Weight = ch.Weight
+	}
+	if ch.Status != 0 {
+		cur.Status = ch.Status
+	}
+	cur.TripReason = ch.TripReason
+	cur.UpdatedAt = time.Now().UTC()
+	v.s.rebuildAbilitiesLocked()
+	*ch = *cloneChannel(cur)
+	return nil
+}
+
+func (v channelRepoView) Delete(_ context.Context, id uint64) error {
+	v.s.mu.Lock()
+	defer v.s.mu.Unlock()
+	if _, ok := v.s.channels[id]; !ok {
+		return domain.ErrNotFound("channel not found")
+	}
+	delete(v.s.channels, id)
+	v.s.rebuildAbilitiesLocked()
+	return nil
+}
+
+func (v channelRepoView) MarkHardTripped(_ context.Context, channelID uint64, reason string) error {
+	v.s.mu.Lock()
+	defer v.s.mu.Unlock()
+	cur, ok := v.s.channels[channelID]
+	if !ok {
+		return nil
+	}
+	cur.Status = domain.ChannelStatusHardTripped
+	cur.TripReason = reason
+	cur.UpdatedAt = time.Now().UTC()
+	v.s.rebuildAbilitiesLocked()
+	return nil
+}
+
+func (v channelRepoView) ResetBreaker(_ context.Context, channelID uint64) error {
+	v.s.mu.Lock()
+	defer v.s.mu.Unlock()
+	cur, ok := v.s.channels[channelID]
+	if !ok {
+		return domain.ErrNotFound("channel not found")
+	}
+	cur.Status = domain.ChannelStatusEnabled
+	cur.TripReason = ""
+	cur.UpdatedAt = time.Now().UTC()
+	v.s.rebuildAbilitiesLocked()
+	return nil
+}
+
+// --- LedgerRepo ---
+
+func (v ledgerRepoView) BatchPersistUsage(_ context.Context, events []domain.UsageSettledEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	v.s.mu.Lock()
+	defer v.s.mu.Unlock()
+
+	for _, ev := range events {
+		if _, exists := v.s.seenUsageReqs[ev.RequestID]; !exists {
+			v.s.seenUsageReqs[ev.RequestID] = struct{}{}
+			createdAt := ev.CreatedAt
+			if createdAt.IsZero() {
+				createdAt = time.Now().UTC()
+			}
+			v.s.usageLogs = append(v.s.usageLogs, domain.UsageLog{
+				ID:               v.s.nextLogID,
+				RequestID:        ev.RequestID,
+				TenantID:         ev.TenantID,
+				APIKeyID:         ev.APIKeyID,
+				ChannelID:        ev.ChannelID,
+				ProviderType:     ev.ProviderType,
+				RequestedModel:   ev.RequestedModel,
+				ActualModel:      ev.ActualModel,
+				IsStream:         ev.IsStream,
+				StatusCode:       ev.StatusCode,
+				PromptTokens:     ev.PromptTokens,
+				CompletionTokens: ev.CompletionTokens,
+				ReservedQuota:    ev.ReservedQuota,
+				CostQuota:        ev.CostQuota,
+				TTFTMs:           ev.TTFTMs,
+				TotalLatencyMs:   ev.TotalLatencyMs,
+				RetryCount:       ev.RetryCount,
+				FinishStatus:     ev.FinishStatus,
+				ErrorCode:        ev.ErrorCode,
+				CreatedAt:        createdAt,
+			})
+			v.s.nextLogID++
+		}
+
+		idem := ledgerIdemKey(ev.RequestID, domain.LedgerEventConsume)
+		if ev.CostQuota > 0 {
+			if _, exists := v.s.seenLedgerKeys[idem]; !exists {
+				v.s.seenLedgerKeys[idem] = struct{}{}
+				createdAt := ev.CreatedAt
+				if createdAt.IsZero() {
+					createdAt = time.Now().UTC()
+				}
+				v.s.ledger = append(v.s.ledger, domain.QuotaLedgerEntry{
+					ID:               v.s.nextLedgerID,
+					RequestID:        ev.RequestID,
+					TenantID:         ev.TenantID,
+					APIKeyID:         ev.APIKeyID,
+					EventType:        domain.LedgerEventConsume,
+					DeltaQuota:       -ev.CostQuota,
+					PromptTokens:     ev.PromptTokens,
+					CompletionTokens: ev.CompletionTokens,
+					CreatedAt:        createdAt,
+				})
+				v.s.nextLedgerID++
+
+				if t, ok := v.s.tenants[ev.TenantID]; ok {
+					t.UsedQuota += ev.CostQuota
+					t.UpdatedAt = createdAt
+				}
+				if k, ok := v.s.apiKeys[ev.APIKeyID]; ok {
+					k.UsedQuota += ev.CostQuota
+					k.UpdatedAt = createdAt
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (v ledgerRepoView) HasUsageLog(_ context.Context, requestID string) (bool, error) {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+	_, ok := v.s.seenUsageReqs[requestID]
+	return ok, nil
+}
+
+func (v ledgerRepoView) GetUsageLogByRequestID(_ context.Context, requestID string) (*domain.UsageLog, error) {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+	for i := len(v.s.usageLogs) - 1; i >= 0; i-- {
+		if v.s.usageLogs[i].RequestID == requestID {
+			cp := v.s.usageLogs[i]
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+
+func (v ledgerRepoView) ListUsageLogs(_ context.Context, filter domain.UsageLogFilter) ([]domain.UsageLog, error) {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+
+	limit := filter.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	out := make([]domain.UsageLog, 0, min(limit, len(v.s.usageLogs)))
+	for i := len(v.s.usageLogs) - 1; i >= 0 && len(out) < limit; i-- {
+		row := v.s.usageLogs[i]
+		if filter.TenantID > 0 && row.TenantID != filter.TenantID {
+			continue
+		}
+		if filter.ChannelID > 0 && row.ChannelID != filter.ChannelID {
+			continue
+		}
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+func (v ledgerRepoView) ListLedgerEntries(_ context.Context, tenantID uint64, limit int) ([]domain.QuotaLedgerEntry, error) {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	out := make([]domain.QuotaLedgerEntry, 0, min(limit, len(v.s.ledger)))
+	for i := len(v.s.ledger) - 1; i >= 0 && len(out) < limit; i-- {
+		row := v.s.ledger[i]
+		if tenantID > 0 && row.TenantID != tenantID {
+			continue
+		}
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+func (v ledgerRepoView) AggregateOverview(_ context.Context, since time.Time) (*domain.MetricsOverview, error) {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+
+	samples := make([]domain.MetricSample, 0, len(v.s.usageLogs))
+	for _, row := range v.s.usageLogs {
+		if !since.IsZero() && row.CreatedAt.Before(since) {
+			continue
+		}
+		samples = append(samples, domain.MetricSample{
+			ChannelID:        row.ChannelID,
+			ProviderType:     row.ProviderType,
+			StatusCode:       row.StatusCode,
+			PromptTokens:     row.PromptTokens,
+			CompletionTokens: row.CompletionTokens,
+			CostQuota:        row.CostQuota,
+			TTFTMs:           row.TTFTMs,
+			CreatedAt:        row.CreatedAt,
+		})
+	}
+	return domain.ComputeMetricsOverview(samples, since), nil
+}
