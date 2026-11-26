@@ -1,0 +1,167 @@
+export interface HealthStatus {
+  status: string;
+  service: string;
+  version: string;
+  mode: string;
+  role: string;
+  request_id?: string;
+}
+
+export interface Tenant {
+  id: number;
+  name: string;
+  tier_group: string;
+  status: number;
+  total_quota: number;
+  used_quota: number;
+  rpm_limit: number;
+  tpm_limit: number;
+  max_inflight: number;
+  created_at: string;
+  updated_at: string;
+  runtime_available?: number;
+  runtime_frozen?: number;
+}
+
+export interface APIKey {
+  id: number;
+  tenant_id: number;
+  name: string;
+  key_prefix: string;
+  status: number;
+  quota_limit: number;
+  used_quota: number;
+  allowed_models?: string[];
+  rpm_limit: number;
+  tpm_limit: number;
+  max_inflight: number;
+  expires_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateAPIKeyResponse {
+  raw_key: string;
+  api_key: APIKey;
+}
+
+export interface Channel {
+  id: number;
+  name: string;
+  provider_type: "openai" | "anthropic" | "mock" | string;
+  base_url: string;
+  models: string[];
+  model_mapping?: Record<string, string>;
+  tier_groups: string[];
+  priority: number;
+  weight: number;
+  status: number; // 1 enabled, 2 disabled, 3 hard_tripped
+  trip_reason?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChannelRuntimeStat {
+  channel_id: number;
+  name: string;
+  provider_type: string;
+  priority: number;
+  weight: number;
+  status: number;
+  inflight: number;
+  ewma_ttft_ms: number;
+  ewma_tpot_ms: number;
+  cost_score: number;
+  breaker_state: "closed" | "cooling_429" | "open" | "half_open" | "hard_tripped" | "disabled" | string;
+  cooldown_remaining_ms: number;
+  window_requests: number;
+  window_failures: number;
+  trip_reason?: string;
+}
+
+export interface UsageLog {
+  id: number;
+  request_id: string;
+  tenant_id: number;
+  api_key_id: number;
+  channel_id: number;
+  provider_type: string;
+  requested_model: string;
+  actual_model: string;
+  is_stream: boolean;
+  status_code: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  reserved_quota: number;
+  cost_quota: number;
+  ttft_ms: number;
+  total_latency_ms: number;
+  retry_count: number;
+  finish_status: string;
+  error_code: string;
+  created_at: string;
+}
+
+export interface QuotaLedgerEntry {
+  id: number;
+  request_id: string;
+  tenant_id: number;
+  api_key_id: number;
+  event_type: number; // 1 consume, 2 grant, 3 reconcile
+  delta_quota: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  created_at: string;
+}
+
+export interface TimeSeriesPoint {
+  bucket: string;
+  requests: number;
+  tokens: number;
+  avg_ttft_ms: number;
+  p95_ttft_ms: number;
+}
+
+export interface ChannelShare {
+  channel_id: number;
+  provider_type: string;
+  requests: number;
+  tokens: number;
+}
+
+export interface MetricsOverview {
+  total_requests: number;
+  success_requests: number;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_cost_quota: number;
+  avg_ttft_ms: number;
+  p50_ttft_ms: number;
+  p95_ttft_ms: number;
+  p99_ttft_ms: number;
+  timeseries: TimeSeriesPoint[];
+  channel_distribution: ChannelShare[];
+}
+
+export interface ChatMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+
+export interface StreamTelemetry {
+  phase: "idle" | "reserving" | "streaming" | "settled" | "aborted" | "error";
+  requestId: string;
+  channelId: number;
+  provider: string;
+  retryCount: number;
+  ttftMs: number;
+  tpotMs: number;
+  totalElapsedMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  reservedQuota: number;
+  settledQuota: number;
+  refundedQuota: number;
+  errorMessage?: string;
+}
