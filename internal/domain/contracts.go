@@ -106,3 +106,11 @@ type LedgerRepo interface {
 	ListLedgerEntries(ctx context.Context, tenantID uint64, limit int) ([]QuotaLedgerEntry, error)
 	AggregateOverview(ctx context.Context, since time.Time) (*MetricsOverview, error)
 }
+
+// ModelPricingRepo manages dynamic per-model pricing rates.
+type ModelPricingRepo interface {
+	List(ctx context.Context) ([]ModelPricing, error)
+	GetByModel(ctx context.Context, model string) (*ModelPricing, error)
+	Upsert(ctx context.Context, p *ModelPricing) error
+	Delete(ctx context.Context, id uint64) error
+}

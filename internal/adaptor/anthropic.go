@@ -16,7 +16,8 @@ import (
 
 const defaultAnthropicMaxTokens = 4096
 
-// AnthropicAdaptor translates OpenAI chat completion requests/responses into Anthropic Messages format.
+// AnthropicAdaptor translates OpenAI chat completion requests/responses into Anthropic Messages format,
+// supporting multimodal images, thinking deltas, and bidirectional tool_calls/tool_use translation.
 type AnthropicAdaptor struct{}
 
 // NewAnthropicAdaptor constructs an Anthropic Messages protocol adaptor.
@@ -28,9 +29,34 @@ func (a *AnthropicAdaptor) ProviderType() string {
 	return "anthropic"
 }
 
+type anthropicImageSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type,omitempty"`
+	Data      string `json:"data,omitempty"`
+	URL       string `json:"url,omitempty"`
+}
+
+type anthropicContent struct {
+	Type      string                `json:"type"`
+	Text      string                `json:"text,omitempty"`
+	Thinking  string                `json:"thinking,omitempty"`
+	Source    *anthropicImageSource `json:"source,omitempty"`
+	ID        string                `json:"id,omitempty"`
+	Name      string                `json:"name,omitempty"`
+	Input     any                   `json:"input,omitempty"`
+	ToolUseID string                `json:"tool_use_id,omitempty"`
+	Content   string                `json:"content,omitempty"`
+}
+
 type anthropicMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string             `json:"role"`
+	Content []anthropicContent `json:"content"`
+}
+
+type anthropicTool struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	InputSchema any    `json:"input_schema"`
 }
 
 type anthropicRequest struct {
@@ -41,35 +67,42 @@ type anthropicRequest struct {
 	Stream      bool               `json:"stream,omitempty"`
 	Temperature *float64           `json:"temperature,omitempty"`
 	TopP        *float64           `json:"top_p,omitempty"`
+	Tools       []anthropicTool    `json:"tools,omitempty"`
+	ToolChoice  any                `json:"tool_choice,omitempty"`
+}
+
+type anthropicUsage struct {
+	InputTokens          int `json:"input_tokens"`
+	OutputTokens         int `json:"output_tokens"`
+	CacheReadInputTokens int `json:"cache_read_input_tokens,omitempty"`
 }
 
 type anthropicResponse struct {
-	ID         string `json:"id"`
-	Type       string `json:"type"`
-	Role       string `json:"role"`
-	Model      string `json:"model"`
-	StopReason string `json:"stop_reason"`
-	Content    []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"content"`
-	Usage struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
-	} `json:"usage"`
+	ID         string             `json:"id"`
+	Type       string             `json:"type"`
+	Role       string             `json:"role"`
+	Model      string             `json:"model"`
+	StopReason string             `json:"stop_reason"`
+	Content    []anthropicContent `json:"content"`
+	Usage      anthropicUsage     `json:"usage"`
 }
 
-func (a *AnthropicAdaptor) BuildRequest(ctx context.Context, ch *domain.Channel, plainAPIKey string, req *ChatReqAlias) (*http.Request, string, error) {
-	return a.buildRequest(ctx, ch, plainAPIKey, req)
-}
-
-type ChatReqAlias = domain.ChatCompletionRequest
-
-func (a *AnthropicAdaptor) buildRequest(ctx context.Context, ch *domain.Channel, plainAPIKey string, req *domain.ChatCompletionRequest) (*http.Request, string, error) {
+func (a *AnthropicAdaptor) BuildRequest(ctx context.Context, ch *domain.Channel, plainAPIKey string, req *domain.ChatCompletionRequest) (*http.Request, string, error) {
 	actualModel := ResolveModel(ch, req.Model)
 
 	var sysParts []string
 	msgs := make([]anthropicMessage, 0, len(req.Messages))
+	appendMsg := func(role string, blocks []anthropicContent) {
+		if len(blocks) == 0 {
+			return
+		}
+		if len(msgs) > 0 && msgs[len(msgs)-1].Role == role {
+			msgs[len(msgs)-1].Content = append(msgs[len(msgs)-1].Content, blocks...)
+			return
+		}
+		msgs = append(msgs, anthropicMessage{Role: role, Content: blocks})
+	}
+
 	for _, m := range req.Messages {
 		if strings.EqualFold(m.Role, "system") {
 			if strings.TrimSpace(m.Content) != "" {
@@ -77,14 +110,92 @@ func (a *AnthropicAdaptor) buildRequest(ctx context.Context, ch *domain.Channel,
 			}
 			continue
 		}
-		role := m.Role
-		if role != "assistant" {
-			role = "user"
+		if strings.EqualFold(m.Role, "tool") {
+			appendMsg("user", []anthropicContent{{
+				Type:      "tool_result",
+				ToolUseID: m.ToolCallID,
+				Content:   m.Content,
+			}})
+			continue
 		}
-		msgs = append(msgs, anthropicMessage{
-			Role:    role,
-			Content: m.Content,
+
+		role := "user"
+		if strings.EqualFold(m.Role, "assistant") {
+			role = "assistant"
+		}
+
+		var blocks []anthropicContent
+		if len(m.ContentParts) > 0 {
+			for _, part := range m.ContentParts {
+				switch part.Type {
+				case "text":
+					if part.Text != "" {
+						blocks = append(blocks, anthropicContent{Type: "text", Text: part.Text})
+					}
+				case "image_url":
+					if part.ImageURL != nil && part.ImageURL.URL != "" {
+						blocks = append(blocks, anthropicContent{
+							Type:   "image",
+							Source: parseAnthropicImageSource(part.ImageURL.URL),
+						})
+					}
+				}
+			}
+		} else if m.Content != "" || len(m.ToolCalls) == 0 {
+			blocks = append(blocks, anthropicContent{Type: "text", Text: m.Content})
+		}
+
+		for _, tc := range m.ToolCalls {
+			inputObj := map[string]any{}
+			if strings.TrimSpace(tc.Function.Arguments) != "" {
+				_ = json.Unmarshal([]byte(tc.Function.Arguments), &inputObj)
+			}
+			blocks = append(blocks, anthropicContent{
+				Type:  "tool_use",
+				ID:    tc.ID,
+				Name:  tc.Function.Name,
+				Input: inputObj,
+			})
+		}
+		appendMsg(role, blocks)
+	}
+
+	claudeTools := make([]anthropicTool, 0, len(req.Tools))
+	for _, t := range req.Tools {
+		schema := t.Function.Parameters
+		if schema == nil {
+			schema = map[string]any{"type": "object"}
+		}
+		claudeTools = append(claudeTools, anthropicTool{
+			Name:        t.Function.Name,
+			Description: t.Function.Description,
+			InputSchema: schema,
 		})
+	}
+
+	var toolChoice any
+	if len(claudeTools) > 0 {
+		tc := struct {
+			Type string `json:"type"`
+			Name string `json:"name,omitempty"`
+		}{Type: "auto"}
+		switch v := req.ToolChoice.(type) {
+		case string:
+			switch strings.ToLower(v) {
+			case "required", "any":
+				tc.Type = "any"
+			case "auto":
+				tc.Type = "auto"
+			}
+		case map[string]any:
+			if fn, ok := v["function"].(map[string]any); ok {
+				if fnName, ok := fn["name"].(string); ok && fnName != "" {
+					tc.Type = "tool"
+					tc.Name = fnName
+				}
+			}
+		}
+		toolChoice = tc
 	}
 
 	maxTokens := defaultAnthropicMaxTokens
@@ -100,6 +211,8 @@ func (a *AnthropicAdaptor) buildRequest(ctx context.Context, ch *domain.Channel,
 		Stream:      req.Stream,
 		Temperature: req.Temperature,
 		TopP:        req.TopP,
+		Tools:       claudeTools,
+		ToolChoice:  toolChoice,
 	}
 	payload, err := json.Marshal(&outReq)
 	if err != nil {
@@ -119,6 +232,27 @@ func (a *AnthropicAdaptor) buildRequest(ctx context.Context, ch *domain.Channel,
 	return httpReq, actualModel, nil
 }
 
+func parseAnthropicImageSource(rawURL string) *anthropicImageSource {
+	if strings.HasPrefix(rawURL, "data:") {
+		trimmed := strings.TrimPrefix(rawURL, "data:")
+		if meta, data, ok := strings.Cut(trimmed, ","); ok {
+			mimeType := strings.TrimSuffix(meta, ";base64")
+			if mimeType == "" {
+				mimeType = "image/png"
+			}
+			return &anthropicImageSource{
+				Type:      "base64",
+				MediaType: mimeType,
+				Data:      data,
+			}
+		}
+	}
+	return &anthropicImageSource{
+		Type: "url",
+		URL:  rawURL,
+	}
+}
+
 func (a *AnthropicAdaptor) ParseNonStream(resp *http.Response) (*domain.ChatCompletionResponse, error) {
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -129,16 +263,41 @@ func (a *AnthropicAdaptor) ParseNonStream(resp *http.Response) (*domain.ChatComp
 		return nil, fmt.Errorf("decode anthropic response: %w", err)
 	}
 
-	var text strings.Builder
+	var text, reasoning strings.Builder
+	var toolCalls []domain.ToolCall
 	for _, block := range raw.Content {
-		if block.Type == "text" {
+		switch block.Type {
+		case "text":
 			text.WriteString(block.Text)
+		case "thinking":
+			if block.Thinking != "" {
+				reasoning.WriteString(block.Thinking)
+			} else {
+				reasoning.WriteString(block.Text)
+			}
+		case "tool_use":
+			argsB, _ := json.Marshal(block.Input)
+			idx := len(toolCalls)
+			toolCalls = append(toolCalls, domain.ToolCall{
+				Index: &idx,
+				ID:    block.ID,
+				Type:  "function",
+				Function: domain.FunctionCall{
+					Name:      block.Name,
+					Arguments: string(argsB),
+				},
+			})
 		}
 	}
 	finishReason := mapAnthropicStopReason(raw.StopReason)
 	id := raw.ID
 	if id == "" {
 		id = "chatcmpl-" + idgen.NewUUIDv7()
+	}
+
+	var details *domain.PromptTokensDetails
+	if raw.Usage.CacheReadInputTokens > 0 {
+		details = &domain.PromptTokensDetails{CachedTokens: raw.Usage.CacheReadInputTokens}
 	}
 
 	return &domain.ChatCompletionResponse{
@@ -150,37 +309,40 @@ func (a *AnthropicAdaptor) ParseNonStream(resp *http.Response) (*domain.ChatComp
 			{
 				Index: 0,
 				Message: domain.ChatMessage{
-					Role:    "assistant",
-					Content: text.String(),
+					Role:             "assistant",
+					Content:          text.String(),
+					ReasoningContent: reasoning.String(),
+					ToolCalls:        toolCalls,
 				},
 				FinishReason: &finishReason,
 			},
 		},
 		Usage: &domain.TokenUsage{
-			PromptTokens:     raw.Usage.InputTokens,
-			CompletionTokens: raw.Usage.OutputTokens,
-			TotalTokens:      raw.Usage.InputTokens + raw.Usage.OutputTokens,
+			PromptTokens:        raw.Usage.InputTokens,
+			CompletionTokens:    raw.Usage.OutputTokens,
+			TotalTokens:         raw.Usage.InputTokens + raw.Usage.OutputTokens,
+			PromptTokensDetails: details,
 		},
 	}, nil
 }
 
 type anthropicStreamEnvelope struct {
 	Type    string `json:"type"`
+	Index   int    `json:"index"`
 	Message *struct {
-		ID    string `json:"id"`
-		Model string `json:"model"`
-		Usage *struct {
-			InputTokens int `json:"input_tokens"`
-		} `json:"usage"`
+		ID    string          `json:"id"`
+		Model string          `json:"model"`
+		Usage *anthropicUsage `json:"usage"`
 	} `json:"message"`
-	Delta *struct {
-		Type       string `json:"type"`
-		Text       string `json:"text"`
-		StopReason string `json:"stop_reason"`
+	ContentBlock *anthropicContent `json:"content_block"`
+	Delta        *struct {
+		Type        string `json:"type"`
+		Text        string `json:"text"`
+		Thinking    string `json:"thinking"`
+		PartialJSON string `json:"partial_json"`
+		StopReason  string `json:"stop_reason"`
 	} `json:"delta"`
-	Usage *struct {
-		OutputTokens int `json:"output_tokens"`
-	} `json:"usage"`
+	Usage *anthropicUsage `json:"usage"`
 	Error *struct {
 		Type    string `json:"type"`
 		Message string `json:"message"`
@@ -219,7 +381,14 @@ func (a *AnthropicAdaptor) ParseStreamLine(line []byte, model string) (*domain.S
 				chunkModel = env.Message.Model
 			}
 			if env.Message.Usage != nil {
-				usage = &domain.TokenUsage{PromptTokens: env.Message.Usage.InputTokens}
+				var details *domain.PromptTokensDetails
+				if env.Message.Usage.CacheReadInputTokens > 0 {
+					details = &domain.PromptTokensDetails{CachedTokens: env.Message.Usage.CacheReadInputTokens}
+				}
+				usage = &domain.TokenUsage{
+					PromptTokens:        env.Message.Usage.InputTokens,
+					PromptTokensDetails: details,
+				}
 			}
 		}
 		return &domain.StreamChunkEvent{
@@ -235,22 +404,123 @@ func (a *AnthropicAdaptor) ParseStreamLine(line []byte, model string) (*domain.S
 			Usage: usage,
 		}, nil
 
-	case "content_block_delta":
-		if env.Delta == nil || env.Delta.Type != "text_delta" || env.Delta.Text == "" {
+	case "content_block_start":
+		if env.ContentBlock == nil {
 			return nil, nil
 		}
-		return &domain.StreamChunkEvent{
-			Chunk: &domain.ChatStreamChunk{
-				ID:      "chatcmpl-" + idgen.NewUUIDv7(),
-				Object:  "chat.completion.chunk",
-				Created: now,
-				Model:   model,
-				Choices: []domain.ChatStreamChoice{
-					{Index: 0, Delta: domain.ChatStreamDelta{Content: env.Delta.Text}},
+		if env.ContentBlock.Type == "tool_use" {
+			idx := env.Index
+			return &domain.StreamChunkEvent{
+				Chunk: &domain.ChatStreamChunk{
+					ID:      "chatcmpl-" + idgen.NewUUIDv7(),
+					Object:  "chat.completion.chunk",
+					Created: now,
+					Model:   model,
+					Choices: []domain.ChatStreamChoice{
+						{
+							Index: 0,
+							Delta: domain.ChatStreamDelta{
+								ToolCalls: []domain.ToolCall{{
+									Index: &idx,
+									ID:    env.ContentBlock.ID,
+									Type:  "function",
+									Function: domain.FunctionCall{
+										Name:      env.ContentBlock.Name,
+										Arguments: "",
+									},
+								}},
+							},
+						},
+					},
 				},
-			},
-			DeltaText: env.Delta.Text,
-		}, nil
+				DeltaText: env.ContentBlock.Name,
+			}, nil
+		}
+		if env.ContentBlock.Type == "text" && env.ContentBlock.Text != "" {
+			return &domain.StreamChunkEvent{
+				Chunk: &domain.ChatStreamChunk{
+					ID:      "chatcmpl-" + idgen.NewUUIDv7(),
+					Object:  "chat.completion.chunk",
+					Created: now,
+					Model:   model,
+					Choices: []domain.ChatStreamChoice{
+						{Index: 0, Delta: domain.ChatStreamDelta{Content: env.ContentBlock.Text}},
+					},
+				},
+				DeltaText: env.ContentBlock.Text,
+			}, nil
+		}
+		return nil, nil
+
+	case "content_block_delta":
+		if env.Delta == nil {
+			return nil, nil
+		}
+		switch env.Delta.Type {
+		case "text_delta":
+			if env.Delta.Text == "" {
+				return nil, nil
+			}
+			return &domain.StreamChunkEvent{
+				Chunk: &domain.ChatStreamChunk{
+					ID:      "chatcmpl-" + idgen.NewUUIDv7(),
+					Object:  "chat.completion.chunk",
+					Created: now,
+					Model:   model,
+					Choices: []domain.ChatStreamChoice{
+						{Index: 0, Delta: domain.ChatStreamDelta{Content: env.Delta.Text}},
+					},
+				},
+				DeltaText: env.Delta.Text,
+			}, nil
+		case "thinking_delta":
+			thinking := env.Delta.Thinking
+			if thinking == "" {
+				thinking = env.Delta.Text
+			}
+			if thinking == "" {
+				return nil, nil
+			}
+			return &domain.StreamChunkEvent{
+				Chunk: &domain.ChatStreamChunk{
+					ID:      "chatcmpl-" + idgen.NewUUIDv7(),
+					Object:  "chat.completion.chunk",
+					Created: now,
+					Model:   model,
+					Choices: []domain.ChatStreamChoice{
+						{Index: 0, Delta: domain.ChatStreamDelta{ReasoningContent: thinking}},
+					},
+				},
+				DeltaText: thinking,
+			}, nil
+		case "input_json_delta":
+			if env.Delta.PartialJSON == "" {
+				return nil, nil
+			}
+			idx := env.Index
+			return &domain.StreamChunkEvent{
+				Chunk: &domain.ChatStreamChunk{
+					ID:      "chatcmpl-" + idgen.NewUUIDv7(),
+					Object:  "chat.completion.chunk",
+					Created: now,
+					Model:   model,
+					Choices: []domain.ChatStreamChoice{
+						{
+							Index: 0,
+							Delta: domain.ChatStreamDelta{
+								ToolCalls: []domain.ToolCall{{
+									Index:    &idx,
+									Function: domain.FunctionCall{Arguments: env.Delta.PartialJSON},
+								}},
+							},
+						},
+					},
+				},
+				DeltaText: env.Delta.PartialJSON,
+			}, nil
+		default:
+			return nil, nil
+		}
 
 	case "message_delta":
 		var finishPtr *string
@@ -286,7 +556,7 @@ func (a *AnthropicAdaptor) ParseStreamLine(line []byte, model string) (*domain.S
 		return nil, fmt.Errorf("anthropic upstream stream error: %s", msg)
 
 	default:
-		// Ignore content_block_start, content_block_stop, ping.
+		// Ignore content_block_stop, signature_delta, ping.
 		return nil, nil
 	}
 }
@@ -297,6 +567,8 @@ func mapAnthropicStopReason(reason string) string {
 		return "stop"
 	case "max_tokens":
 		return "length"
+	case "tool_use":
+		return "tool_calls"
 	default:
 		return reason
 	}

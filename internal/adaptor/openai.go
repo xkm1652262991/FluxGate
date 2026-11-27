@@ -96,6 +96,11 @@ func (a *OpenAIAdaptor) ParseStreamLine(line []byte, model string) (*domain.Stre
 	var deltaText strings.Builder
 	for _, c := range chunk.Choices {
 		deltaText.WriteString(c.Delta.Content)
+		deltaText.WriteString(c.Delta.ReasoningContent)
+		for _, tc := range c.Delta.ToolCalls {
+			deltaText.WriteString(tc.Function.Name)
+			deltaText.WriteString(tc.Function.Arguments)
+		}
 	}
 
 	return &domain.StreamChunkEvent{

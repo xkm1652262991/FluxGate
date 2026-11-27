@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -51,11 +52,13 @@ type tenantRepoView struct{ s *Store }
 type apiKeyRepoView struct{ s *Store }
 type channelRepoView struct{ s *Store }
 type ledgerRepoView struct{ s *Store }
+type pricingRepoView struct{ s *Store }
 
-func (s *Store) TenantRepo() domain.TenantRepo   { return tenantRepoView{s: s} }
-func (s *Store) APIKeyRepo() domain.APIKeyRepo   { return apiKeyRepoView{s: s} }
-func (s *Store) ChannelRepo() domain.ChannelRepo { return channelRepoView{s: s} }
-func (s *Store) LedgerRepo() domain.LedgerRepo   { return ledgerRepoView{s: s} }
+func (s *Store) TenantRepo() domain.TenantRepo        { return tenantRepoView{s: s} }
+func (s *Store) APIKeyRepo() domain.APIKeyRepo        { return apiKeyRepoView{s: s} }
+func (s *Store) ChannelRepo() domain.ChannelRepo      { return channelRepoView{s: s} }
+func (s *Store) LedgerRepo() domain.LedgerRepo        { return ledgerRepoView{s: s} }
+func (s *Store) PricingRepo() domain.ModelPricingRepo { return pricingRepoView{s: s} }
 
 // --- TenantRepo ---
 
@@ -819,23 +822,238 @@ func (v ledgerRepoView) ListLedgerEntries(ctx context.Context, tenantID uint64, 
 }
 
 func (v ledgerRepoView) AggregateOverview(ctx context.Context, since time.Time) (*domain.MetricsOverview, error) {
-	const q = `SELECT channel_id, provider_type, status_code, prompt_tokens, completion_tokens, cost_quota, ttft_ms, created_at FROM usage_logs WHERE created_at >= ?`
-	rows, err := v.s.db.QueryContext(ctx, q, since)
+	ov := &domain.MetricsOverview{
+		TimeSeries:          []domain.TimeSeriesPoint{},
+		ChannelDistribution: []domain.ChannelShare{},
+	}
+
+	// 1. Bounded SQL aggregate totals (avoids scanning and pulling all historical rows into Go memory).
+	const totalsSQL = `
+		SELECT
+			COUNT(*),
+			COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(prompt_tokens), 0),
+			COALESCE(SUM(completion_tokens), 0),
+			COALESCE(SUM(cost_quota), 0),
+			COALESCE(AVG(NULLIF(ttft_ms, 0)), 0)
+		FROM usage_logs
+		WHERE created_at >= ?`
+	if err := v.s.db.QueryRowContext(ctx, totalsSQL, since).Scan(
+		&ov.TotalRequests,
+		&ov.SuccessRequests,
+		&ov.TotalPromptTokens,
+		&ov.TotalCompletionTokens,
+		&ov.TotalCostQuota,
+		&ov.AvgTTFTMs,
+	); err != nil {
+		return nil, err
+	}
+	if ov.TotalRequests == 0 {
+		return ov, nil
+	}
+
+	// 2. Time-series bucket aggregation via SQL GROUP BY.
+	minuteBuckets := !since.IsZero() && time.Since(since) <= 2*time.Hour
+	bucketSec := int64(3600)
+	if minuteBuckets {
+		bucketSec = 60
+	}
+	const tsSQL = `
+		SELECT
+			FLOOR(UNIX_TIMESTAMP(created_at) / ?) AS bucket_idx,
+			COUNT(*) AS reqs,
+			COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS toks,
+			COALESCE(AVG(NULLIF(ttft_ms, 0)), 0) AS avg_ttft
+		FROM usage_logs
+		WHERE created_at >= ?
+		GROUP BY bucket_idx
+		ORDER BY bucket_idx ASC`
+	tsRows, err := v.s.db.QueryContext(ctx, tsSQL, bucketSec, since)
+	if err != nil {
+		return nil, err
+	}
+	defer tsRows.Close()
+
+	bucketIdxByLabel := make(map[string]int)
+	for tsRows.Next() {
+		var bucketIdx int64
+		var pt domain.TimeSeriesPoint
+		if err := tsRows.Scan(&bucketIdx, &pt.Requests, &pt.Tokens, &pt.AvgTTFTMs); err != nil {
+			return nil, err
+		}
+		t := time.Unix(bucketIdx*bucketSec, 0).Local()
+		if minuteBuckets {
+			pt.Bucket = t.Format("15:04")
+		} else {
+			pt.Bucket = t.Format("01-02 15:00")
+		}
+		bucketIdxByLabel[pt.Bucket] = len(ov.TimeSeries)
+		ov.TimeSeries = append(ov.TimeSeries, pt)
+	}
+	if err := tsRows.Err(); err != nil {
+		return nil, err
+	}
+
+	// 3. Per-channel distribution via SQL GROUP BY.
+	const shareSQL = `
+		SELECT
+			channel_id,
+			provider_type,
+			COUNT(*) AS reqs,
+			COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS toks
+		FROM usage_logs
+		WHERE created_at >= ? AND channel_id > 0
+		GROUP BY channel_id, provider_type
+		ORDER BY reqs DESC, channel_id ASC`
+	shareRows, err := v.s.db.QueryContext(ctx, shareSQL, since)
+	if err != nil {
+		return nil, err
+	}
+	defer shareRows.Close()
+
+	for shareRows.Next() {
+		var sh domain.ChannelShare
+		if err := shareRows.Scan(&sh.ChannelID, &sh.ProviderType, &sh.Requests, &sh.Tokens); err != nil {
+			return nil, err
+		}
+		ov.ChannelDistribution = append(ov.ChannelDistribution, sh)
+	}
+	if err := shareRows.Err(); err != nil {
+		return nil, err
+	}
+
+	// 4. Bounded recent sample (max 5,000 rows) for P50/P95/P99 latency percentiles.
+	const sampleSQL = `SELECT ttft_ms, created_at FROM usage_logs WHERE created_at >= ? AND ttft_ms > 0 ORDER BY id DESC LIMIT 5000`
+	sampleRows, err := v.s.db.QueryContext(ctx, sampleSQL, since)
+	if err != nil {
+		return nil, err
+	}
+	defer sampleRows.Close()
+
+	allTTFTs := make([]int, 0, 256)
+	bucketTTFTs := make(map[string][]int)
+	for sampleRows.Next() {
+		var ttft int
+		var created time.Time
+		if err := sampleRows.Scan(&ttft, &created); err != nil {
+			return nil, err
+		}
+		allTTFTs = append(allTTFTs, ttft)
+		localTS := created.Local()
+		var label string
+		if minuteBuckets {
+			label = localTS.Truncate(time.Minute).Format("15:04")
+		} else {
+			label = localTS.Truncate(time.Hour).Format("01-02 15:00")
+		}
+		bucketTTFTs[label] = append(bucketTTFTs[label], ttft)
+	}
+	if err := sampleRows.Err(); err != nil {
+		return nil, err
+	}
+
+	if len(allTTFTs) > 0 {
+		sort.Ints(allTTFTs)
+		ov.P50TTFTMs = domain.PercentileSorted(allTTFTs, 0.50)
+		ov.P95TTFTMs = domain.PercentileSorted(allTTFTs, 0.95)
+		ov.P99TTFTMs = domain.PercentileSorted(allTTFTs, 0.99)
+	}
+	for label, arr := range bucketTTFTs {
+		if idx, ok := bucketIdxByLabel[label]; ok && len(arr) > 0 {
+			sort.Ints(arr)
+			ov.TimeSeries[idx].P95TTFTMs = domain.PercentileSorted(arr, 0.95)
+		}
+	}
+	return ov, nil
+}
+
+// --- ModelPricingRepo ---
+
+const pricingCols = `id, model, model_type, input_micro_per_1k, output_micro_per_1k, cached_input_micro_1k, per_call_micro, status, updated_at`
+
+func scanModelPricing(row interface{ Scan(...any) error }) (*domain.ModelPricing, error) {
+	var p domain.ModelPricing
+	err := row.Scan(
+		&p.ID, &p.Model, &p.ModelType, &p.InputMicroPer1K,
+		&p.OutputMicroPer1K, &p.CachedInputMicro1K, &p.PerCallMicro, &p.Status, &p.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+func (v pricingRepoView) List(ctx context.Context) ([]domain.ModelPricing, error) {
+	rows, err := v.s.db.QueryContext(ctx, `SELECT `+pricingCols+` FROM model_pricings ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var samples []domain.MetricSample
+	var out []domain.ModelPricing
 	for rows.Next() {
-		var s domain.MetricSample
-		if err := rows.Scan(&s.ChannelID, &s.ProviderType, &s.StatusCode, &s.PromptTokens, &s.CompletionTokens, &s.CostQuota, &s.TTFTMs, &s.CreatedAt); err != nil {
+		p, err := scanModelPricing(rows)
+		if err != nil {
 			return nil, err
 		}
-		samples = append(samples, s)
+		out = append(out, *p)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	return out, rows.Err()
+}
+
+func (v pricingRepoView) GetByModel(ctx context.Context, model string) (*domain.ModelPricing, error) {
+	p, err := scanModelPricing(v.s.db.QueryRowContext(ctx, `SELECT `+pricingCols+` FROM model_pricings WHERE model = ? LIMIT 1`, strings.ToLower(strings.TrimSpace(model))))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
-	return domain.ComputeMetricsOverview(samples, since), nil
+	return p, err
+}
+
+func (v pricingRepoView) Upsert(ctx context.Context, p *domain.ModelPricing) error {
+	modelKey := strings.ToLower(strings.TrimSpace(p.Model))
+	if modelKey == "" {
+		return domain.ErrInvalidRequest("model is required", nil)
+	}
+	modelType := strings.ToLower(strings.TrimSpace(p.ModelType))
+	if modelType == "" {
+		modelType = "chat"
+	}
+	status := p.Status
+	if status == 0 {
+		status = 1
+	}
+
+	const q = `
+		INSERT INTO model_pricings (model, model_type, input_micro_per_1k, output_micro_per_1k, cached_input_micro_1k, per_call_micro, status)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON DUPLICATE KEY UPDATE
+			model_type = VALUES(model_type),
+			input_micro_per_1k = VALUES(input_micro_per_1k),
+			output_micro_per_1k = VALUES(output_micro_per_1k),
+			cached_input_micro_1k = VALUES(cached_input_micro_1k),
+			per_call_micro = VALUES(per_call_micro),
+			status = VALUES(status)`
+	if _, err := v.s.db.ExecContext(ctx, q, modelKey, modelType, p.InputMicroPer1K, p.OutputMicroPer1K, p.CachedInputMicro1K, p.PerCallMicro, status); err != nil {
+		return err
+	}
+	saved, err := v.GetByModel(ctx, modelKey)
+	if err != nil {
+		return err
+	}
+	if saved != nil {
+		*p = *saved
+	}
+	return nil
+}
+
+func (v pricingRepoView) Delete(ctx context.Context, id uint64) error {
+	res, err := v.s.db.ExecContext(ctx, `DELETE FROM model_pricings WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return domain.ErrNotFound("model pricing not found")
+	}
+	return nil
 }

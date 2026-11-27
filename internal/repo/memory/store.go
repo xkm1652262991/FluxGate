@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +24,7 @@ type Store struct {
 	nextAbilityID uint64
 	nextLedgerID  uint64
 	nextLogID     uint64
+	nextPricingID uint64
 
 	tenants   map[uint64]*domain.Tenant
 	apiKeys   map[uint64]*domain.APIKey
@@ -31,6 +33,7 @@ type Store struct {
 	abilities []domain.ChannelAbility
 	ledger    []domain.QuotaLedgerEntry
 	usageLogs []domain.UsageLog
+	pricings  map[string]*domain.ModelPricing
 
 	seenUsageReqs  map[string]struct{}
 	seenLedgerKeys map[string]struct{}
@@ -46,12 +49,21 @@ func NewStore() *Store {
 		nextAbilityID:  1,
 		nextLedgerID:   2,
 		nextLogID:      1,
+		nextPricingID:  1,
 		tenants:        make(map[uint64]*domain.Tenant),
 		apiKeys:        make(map[uint64]*domain.APIKey),
 		keyHashes:      make(map[string]uint64),
 		channels:       make(map[uint64]*domain.Channel),
+		pricings:       make(map[string]*domain.ModelPricing),
 		seenUsageReqs:  make(map[string]struct{}),
 		seenLedgerKeys: make(map[string]struct{}),
+	}
+
+	for _, mp := range domain.DefaultModelPricings() {
+		cp := mp
+		cp.ID = s.nextPricingID
+		s.nextPricingID++
+		s.pricings[strings.ToLower(cp.Model)] = &cp
 	}
 
 	s.tenants[1] = &domain.Tenant{
@@ -276,6 +288,7 @@ type tenantRepoView struct{ s *Store }
 type apiKeyRepoView struct{ s *Store }
 type channelRepoView struct{ s *Store }
 type ledgerRepoView struct{ s *Store }
+type pricingRepoView struct{ s *Store }
 
 // TenantRepo returns the TenantRepo view over Store.
 func (s *Store) TenantRepo() domain.TenantRepo { return tenantRepoView{s: s} }
@@ -288,6 +301,9 @@ func (s *Store) ChannelRepo() domain.ChannelRepo { return channelRepoView{s: s} 
 
 // LedgerRepo returns the LedgerRepo view over Store.
 func (s *Store) LedgerRepo() domain.LedgerRepo { return ledgerRepoView{s: s} }
+
+// PricingRepo returns the ModelPricingRepo view over Store.
+func (s *Store) PricingRepo() domain.ModelPricingRepo { return pricingRepoView{s: s} }
 
 func (v tenantRepoView) GetByID(ctx context.Context, id uint64) (*domain.Tenant, error) {
 	return v.s.GetByID(ctx, id)
@@ -756,4 +772,79 @@ func (v ledgerRepoView) AggregateOverview(_ context.Context, since time.Time) (*
 		})
 	}
 	return domain.ComputeMetricsOverview(samples, since), nil
+}
+
+// --- ModelPricingRepo ---
+
+func (v pricingRepoView) List(_ context.Context) ([]domain.ModelPricing, error) {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+	out := make([]domain.ModelPricing, 0, len(v.s.pricings))
+	for _, p := range v.s.pricings {
+		out = append(out, *p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (v pricingRepoView) GetByModel(_ context.Context, model string) (*domain.ModelPricing, error) {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+	p, ok := v.s.pricings[strings.ToLower(strings.TrimSpace(model))]
+	if !ok {
+		return nil, nil
+	}
+	cp := *p
+	return &cp, nil
+}
+
+func (v pricingRepoView) Upsert(_ context.Context, p *domain.ModelPricing) error {
+	key := strings.ToLower(strings.TrimSpace(p.Model))
+	if key == "" {
+		return domain.ErrInvalidRequest("model is required", nil)
+	}
+	v.s.mu.Lock()
+	defer v.s.mu.Unlock()
+	now := time.Now().UTC()
+	modelType := strings.ToLower(strings.TrimSpace(p.ModelType))
+	if modelType == "" {
+		modelType = "chat"
+	}
+	status := p.Status
+	if status == 0 {
+		status = 1
+	}
+	if cur, exists := v.s.pricings[key]; exists {
+		cur.ModelType = modelType
+		cur.InputMicroPer1K = p.InputMicroPer1K
+		cur.OutputMicroPer1K = p.OutputMicroPer1K
+		cur.CachedInputMicro1K = p.CachedInputMicro1K
+		cur.PerCallMicro = p.PerCallMicro
+		cur.Status = status
+		cur.UpdatedAt = now
+		*p = *cur
+		return nil
+	}
+	cp := *p
+	cp.ID = v.s.nextPricingID
+	v.s.nextPricingID++
+	cp.Model = strings.TrimSpace(p.Model)
+	cp.ModelType = modelType
+	cp.Status = status
+	cp.UpdatedAt = now
+	v.s.pricings[key] = &cp
+	*p = cp
+	return nil
+}
+
+func (v pricingRepoView) Delete(_ context.Context, id uint64) error {
+	v.s.mu.Lock()
+	defer v.s.mu.Unlock()
+	for k, p := range v.s.pricings {
+		if p.ID == id {
+			delete(v.s.pricings, k)
+			return nil
+		}
+	}
+	return domain.ErrNotFound("model pricing not found")
 }

@@ -29,6 +29,7 @@ type Handler struct {
 	apiKeyRepo  domain.APIKeyRepo
 	channelRepo domain.ChannelRepo
 	ledgerRepo  domain.LedgerRepo
+	pricingRepo domain.ModelPricingRepo
 	cache       *cache.Manager
 	balancer    *balancer.Router
 	quotaMgr    *quota.Manager
@@ -60,6 +61,11 @@ func NewHandler(
 	}
 }
 
+// SetPricingRepo attaches an optional ModelPricingRepo for dynamic model pricing management.
+func (h *Handler) SetPricingRepo(repo domain.ModelPricingRepo) {
+	h.pricingRepo = repo
+}
+
 // RegisterRoutes attaches all control-plane endpoints to mux.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/auth/login", h.handleLogin)
@@ -84,6 +90,10 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/logs", h.withAdminAuth(h.handleListLogs))
 	mux.HandleFunc("GET /api/admin/ledger", h.withAdminAuth(h.handleListLedger))
 	mux.HandleFunc("GET /api/admin/metrics/overview", h.withAdminAuth(h.handleMetricsOverview))
+
+	mux.HandleFunc("GET /api/admin/pricings", h.withAdminAuth(h.handleListPricings))
+	mux.HandleFunc("POST /api/admin/pricings", h.withAdminAuth(h.handleUpsertPricing))
+	mux.HandleFunc("DELETE /api/admin/pricings/{id}", h.withAdminAuth(h.handleDeletePricing))
 }
 
 func (h *Handler) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -684,6 +694,81 @@ func (h *Handler) handleMetricsOverview(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, ov)
+}
+
+// --- Dynamic Model Pricing ---
+
+func (h *Handler) handleListPricings(w http.ResponseWriter, r *http.Request) {
+	if h.pricingRepo == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": domain.DefaultModelPricings()})
+		return
+	}
+	items, err := h.pricingRepo.List(r.Context())
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) handleUpsertPricing(w http.ResponseWriter, r *http.Request) {
+	if h.pricingRepo == nil {
+		domain.ErrUpstreamFailure("pricing repository not configured", nil).WriteJSON(w)
+		return
+	}
+	var body struct {
+		Model              string `json:"model"`
+		ModelType          string `json:"model_type"`
+		InputMicroPer1K    int64  `json:"input_micro_per_1k"`
+		OutputMicroPer1K   int64  `json:"output_micro_per_1k"`
+		CachedInputMicro1K int64  `json:"cached_input_micro_1k"`
+		PerCallMicro       int64  `json:"per_call_micro"`
+		Status             int8   `json:"status"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
+		return
+	}
+	if strings.TrimSpace(body.Model) == "" {
+		domain.ErrInvalidRequest("model is required", nil).WriteJSON(w)
+		return
+	}
+	p := &domain.ModelPricing{
+		Model:              strings.TrimSpace(body.Model),
+		ModelType:          strings.TrimSpace(body.ModelType),
+		InputMicroPer1K:    body.InputMicroPer1K,
+		OutputMicroPer1K:   body.OutputMicroPer1K,
+		CachedInputMicro1K: body.CachedInputMicro1K,
+		PerCallMicro:       body.PerCallMicro,
+		Status:             body.Status,
+	}
+	if err := h.pricingRepo.Upsert(r.Context(), p); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if h.cache != nil {
+		h.cache.InvalidatePricings(r.Context())
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (h *Handler) handleDeletePricing(w http.ResponseWriter, r *http.Request) {
+	if h.pricingRepo == nil {
+		domain.ErrUpstreamFailure("pricing repository not configured", nil).WriteJSON(w)
+		return
+	}
+	id, ok := parseUint64Path(w, r, "id")
+	if !ok {
+		return
+	}
+	if err := h.pricingRepo.Delete(r.Context(), id); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if h.cache != nil {
+		h.cache.InvalidatePricings(r.Context())
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
 }
 
 // --- Helpers ---

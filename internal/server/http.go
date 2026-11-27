@@ -47,6 +47,7 @@ type App struct {
 	APIKeyRepo  domain.APIKeyRepo
 	ChannelRepo domain.ChannelRepo
 	LedgerRepo  domain.LedgerRepo
+	PricingRepo domain.ModelPricingRepo
 
 	Cache       *cache.Manager
 	RateLimiter *ratelimit.Limiter
@@ -90,6 +91,7 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 		app.APIKeyRepo = mem.APIKeyRepo()
 		app.ChannelRepo = mem.ChannelRepo()
 		app.LedgerRepo = mem.LedgerRepo()
+		app.PricingRepo = mem.PricingRepo()
 
 		pipe, err := billing.NewEmbeddedPipeline(
 			app.LedgerRepo,
@@ -135,27 +137,45 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 		app.APIKeyRepo = st.APIKeyRepo()
 		app.ChannelRepo = st.ChannelRepo()
 		app.LedgerRepo = st.LedgerRepo()
+		app.PricingRepo = st.PricingRepo()
 
-		kp, err := billing.NewKafkaPipeline(
-			cfg.Kafka.Brokers,
-			cfg.Kafka.UsageTopic,
-			app.LedgerRepo,
-			cfg.Kafka.WALDir,
-			cfg.Kafka.BatchSize,
-			time.Duration(cfg.Kafka.FlushIntervalMs)*time.Millisecond,
-			log,
-		)
-		if err != nil {
-			_ = app.Close()
-			return nil, fmt.Errorf("init kafka billing pipeline: %w", err)
+		if len(cfg.Kafka.Brokers) > 0 {
+			kp, err := billing.NewKafkaPipeline(
+				cfg.Kafka.Brokers,
+				cfg.Kafka.UsageTopic,
+				app.LedgerRepo,
+				cfg.Kafka.WALDir,
+				cfg.Kafka.BatchSize,
+				time.Duration(cfg.Kafka.FlushIntervalMs)*time.Millisecond,
+				log,
+			)
+			if err != nil {
+				_ = app.Close()
+				return nil, fmt.Errorf("init kafka billing pipeline: %w", err)
+			}
+			if cfg.Server.Role == "all" || cfg.Server.Role == "worker" {
+				kp.StartConsumer(ctx)
+			}
+			app.Sink = kp
+		} else {
+			pipe, err := billing.NewEmbeddedPipeline(
+				app.LedgerRepo,
+				cfg.Kafka.WALDir,
+				4,
+				cfg.Kafka.BatchSize,
+				time.Duration(cfg.Kafka.FlushIntervalMs)*time.Millisecond,
+				log,
+			)
+			if err != nil {
+				_ = app.Close()
+				return nil, fmt.Errorf("init direct-mysql billing pipeline: %w", err)
+			}
+			app.Sink = pipe
 		}
-		if cfg.Server.Role == "all" || cfg.Server.Role == "worker" {
-			kp.StartConsumer(ctx)
-		}
-		app.Sink = kp
 	}
 
 	app.Cache = cache.NewManager(app.Redis, app.TenantRepo, app.APIKeyRepo, app.ChannelRepo, log)
+	app.Cache.SetPricingRepo(app.PricingRepo)
 	if err := app.Cache.StartSubscriber(ctx); err != nil {
 		_ = app.Close()
 		return nil, err
@@ -182,12 +202,15 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 		app.QuotaMgr,
 		aesKey,
 	)
+	app.Control.SetPricingRepo(app.PricingRepo)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", app.handleHealthz)
 	mux.HandleFunc("GET /readyz", app.handleReadyz)
 	mux.HandleFunc("GET /v1/models", app.Relay.HandleModels)
 	mux.HandleFunc("POST /v1/chat/completions", app.Relay.HandleChatCompletions)
+	mux.HandleFunc("POST /v1/embeddings", app.Relay.HandleEmbeddings)
+	mux.HandleFunc("POST /v1/rerank", app.Relay.HandleRerank)
 	app.Control.RegisterRoutes(mux)
 
 	app.Handler = corsMiddleware(requestIDMiddleware(mux))
@@ -269,12 +292,13 @@ func corsMiddleware(next http.Handler) http.Handler {
 
 func (a *App) handleHealthz(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":     "ok",
-		"service":    "fluxgate",
-		"version":    Version,
-		"mode":       a.Cfg.Server.Mode,
-		"role":       a.Cfg.Server.Role,
-		"request_id": logger.RequestIDFromContext(req.Context()),
+		"status":        "ok",
+		"service":       "fluxgate",
+		"version":       Version,
+		"mode":          a.Cfg.Server.Mode,
+		"role":          a.Cfg.Server.Role,
+		"kafka_enabled": a.Cfg.Server.Mode == "production" && len(a.Cfg.Kafka.Brokers) > 0,
+		"request_id":    logger.RequestIDFromContext(req.Context()),
 	})
 }
 

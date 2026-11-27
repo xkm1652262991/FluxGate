@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,8 +37,14 @@ type l1Entry[T any] struct {
 }
 
 type invalidationMsg struct {
-	Kind   string `json:"kind"`   // apikey | tenant | routes
+	Kind   string `json:"kind"`   // apikey | tenant | routes | pricings
 	Target string `json:"target"` // keyHash or tenantID
+}
+
+type pricingSnapshot struct {
+	builtAt  time.Time
+	byModel  map[string]domain.ModelPricing
+	allItems []domain.ModelPricing
 }
 
 // RoutingSnapshot holds an immutable, zero-lock view of enabled channel routes.
@@ -75,6 +82,7 @@ type Manager struct {
 	tenantRepo  domain.TenantRepo
 	apiKeyRepo  domain.APIKeyRepo
 	channelRepo domain.ChannelRepo
+	pricingRepo domain.ModelPricingRepo
 	log         *slog.Logger
 
 	sf singleflight.Group
@@ -84,7 +92,14 @@ type Manager struct {
 	tenantMu sync.RWMutex
 	tenantL1 map[uint64]l1Entry[*domain.Tenant]
 
-	snapshot atomic.Pointer[RoutingSnapshot]
+	snapshot    atomic.Pointer[RoutingSnapshot]
+	pricingSnap atomic.Pointer[pricingSnapshot]
+}
+
+// SetPricingRepo attaches an optional ModelPricingRepo for dynamic L1+PubSub pricing lookups.
+func (m *Manager) SetPricingRepo(repo domain.ModelPricingRepo) {
+	m.pricingRepo = repo
+	m.pricingSnap.Store(nil)
 }
 
 // NewManager constructs a multi-level cache Manager.
@@ -167,6 +182,8 @@ func (m *Manager) handleInvalidationPayload(payload string) {
 		}
 	case "routes":
 		m.snapshot.Store(nil)
+	case "pricings":
+		m.pricingSnap.Store(nil)
 	}
 }
 
@@ -446,6 +463,80 @@ func (m *Manager) InvalidateRoutes(ctx context.Context) {
 	if m.rdb != nil {
 		m.publishInvalidation(ctx, invalidationMsg{Kind: "routes"})
 	}
+}
+
+// InvalidatePricings clears the local pricing catalog snapshot and notifies peer nodes via Pub/Sub.
+func (m *Manager) InvalidatePricings(ctx context.Context) {
+	m.pricingSnap.Store(nil)
+	if m.rdb != nil {
+		m.publishInvalidation(ctx, invalidationMsg{Kind: "pricings"})
+	}
+}
+
+// GetModelPricing looks up active pricing by exact lowercase match or longest prefix match.
+func (m *Manager) GetModelPricing(ctx context.Context, model string) (*domain.ModelPricing, error) {
+	if m.pricingRepo == nil {
+		return nil, nil
+	}
+	target := strings.ToLower(strings.TrimSpace(model))
+	if target == "" {
+		return nil, nil
+	}
+
+	snap := m.pricingSnap.Load()
+	if snap == nil || time.Since(snap.builtAt) >= l1TTL {
+		v, err, _ := m.sf.Do("model_pricings", func() (any, error) {
+			if cur := m.pricingSnap.Load(); cur != nil && time.Since(cur.builtAt) < l1TTL {
+				return cur, nil
+			}
+			items, err := m.pricingRepo.List(ctx)
+			if err != nil {
+				return nil, err
+			}
+			byModel := make(map[string]domain.ModelPricing, len(items))
+			active := make([]domain.ModelPricing, 0, len(items))
+			for _, it := range items {
+				if it.Status != 1 {
+					continue
+				}
+				k := strings.ToLower(strings.TrimSpace(it.Model))
+				if k == "" {
+					continue
+				}
+				byModel[k] = it
+				active = append(active, it)
+			}
+			built := &pricingSnapshot{
+				builtAt:  time.Now(),
+				byModel:  byModel,
+				allItems: active,
+			}
+			m.pricingSnap.Store(built)
+			return built, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		snap = v.(*pricingSnapshot)
+	}
+
+	if exact, ok := snap.byModel[target]; ok {
+		cp := exact
+		return &cp, nil
+	}
+	var best *domain.ModelPricing
+	for i := range snap.allItems {
+		cand := snap.allItems[i]
+		prefix := strings.ToLower(strings.TrimSpace(cand.Model))
+		if strings.HasPrefix(target, prefix) && (best == nil || len(prefix) > len(best.Model)) {
+			best = &cand
+		}
+	}
+	if best == nil {
+		return nil, nil
+	}
+	cp := *best
+	return &cp, nil
 }
 
 func (m *Manager) publishInvalidation(ctx context.Context, msg invalidationMsg) {

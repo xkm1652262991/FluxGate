@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,6 +88,8 @@ func NewServer(profile ChaosProfile) *Server {
 	s.mux.HandleFunc("PUT /admin/chaos", s.handlePutChaos)
 	s.mux.HandleFunc("POST /v1/chat/completions", s.handleOpenAIChat)
 	s.mux.HandleFunc("POST /v1/messages", s.handleAnthropicMessages)
+	s.mux.HandleFunc("POST /v1/embeddings", s.handleEmbeddings)
+	s.mux.HandleFunc("POST /v1/rerank", s.handleRerank)
 	return s
 }
 
@@ -256,6 +260,36 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		if !cancellableSleep(r.Context(), totalGenWait) {
 			return
 		}
+		if shouldReturnToolCall(req.Tools, req.Messages) {
+			tc := buildMockToolCall(req.Tools[0])
+			finish := "tool_calls"
+			writeJSON(w, http.StatusOK, domain.ChatCompletionResponse{
+				ID:      "chatcmpl-" + idgen.NewUUIDv7(),
+				Object:  "chat.completion",
+				Created: time.Now().Unix(),
+				Model:   req.Model,
+				Choices: []domain.ChatChoice{
+					{
+						Index: 0,
+						Message: domain.ChatMessage{
+							Role:      "assistant",
+							ToolCalls: []domain.ToolCall{tc},
+						},
+						FinishReason: &finish,
+					},
+				},
+				Usage: &domain.TokenUsage{
+					PromptTokens:     promptTokens,
+					CompletionTokens: 16,
+					TotalTokens:      promptTokens + 16,
+				},
+			})
+			return
+		}
+		var reasoning string
+		if shouldEmitReasoning(r, req.Model) {
+			reasoning = "1. 分析请求上下文与用户意图。\n2. 核对 FluxGate 配额预冻结与渠道延迟指标。\n3. 组织简洁准确的技术结论。"
+		}
 		content := buildMockText(plan.tokens)
 		stopReason := "stop"
 		writeJSON(w, http.StatusOK, domain.ChatCompletionResponse{
@@ -267,8 +301,9 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 				{
 					Index: 0,
 					Message: domain.ChatMessage{
-						Role:    "assistant",
-						Content: content,
+						Role:             "assistant",
+						ReasoningContent: reasoning,
+						Content:          content,
 					},
 					FinishReason: &stopReason,
 				},
@@ -310,6 +345,103 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	})
 	flusher.Flush()
 
+	if shouldReturnToolCall(req.Tools, req.Messages) {
+		tc := buildMockToolCall(req.Tools[0])
+		idx := 0
+		writeSSEData(w, domain.ChatStreamChunk{
+			ID:      streamID,
+			Object:  "chat.completion.chunk",
+			Created: created,
+			Model:   req.Model,
+			Choices: []domain.ChatStreamChoice{
+				{
+					Index: 0,
+					Delta: domain.ChatStreamDelta{
+						ToolCalls: []domain.ToolCall{{
+							Index:    &idx,
+							ID:       tc.ID,
+							Type:     "function",
+							Function: domain.FunctionCall{Name: tc.Function.Name, Arguments: ""},
+						}},
+					},
+				},
+			},
+		})
+		flusher.Flush()
+		_ = cancellableSleep(r.Context(), time.Duration(plan.tpotMs)*time.Millisecond)
+		writeSSEData(w, domain.ChatStreamChunk{
+			ID:      streamID,
+			Object:  "chat.completion.chunk",
+			Created: created,
+			Model:   req.Model,
+			Choices: []domain.ChatStreamChoice{
+				{
+					Index: 0,
+					Delta: domain.ChatStreamDelta{
+						ToolCalls: []domain.ToolCall{{
+							Index:    &idx,
+							Function: domain.FunctionCall{Arguments: tc.Function.Arguments},
+						}},
+					},
+				},
+			},
+		})
+		finish := "tool_calls"
+		writeSSEData(w, domain.ChatStreamChunk{
+			ID:      streamID,
+			Object:  "chat.completion.chunk",
+			Created: created,
+			Model:   req.Model,
+			Choices: []domain.ChatStreamChoice{
+				{Index: 0, Delta: domain.ChatStreamDelta{}, FinishReason: &finish},
+			},
+		})
+		if req.StreamOptions == nil || req.StreamOptions.IncludeUsage {
+			writeSSEData(w, domain.ChatStreamChunk{
+				ID:      streamID,
+				Object:  "chat.completion.chunk",
+				Created: created,
+				Model:   req.Model,
+				Choices: []domain.ChatStreamChoice{},
+				Usage: &domain.TokenUsage{
+					PromptTokens:     promptTokens,
+					CompletionTokens: 16,
+					TotalTokens:      promptTokens + 16,
+				},
+			})
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+		return
+	}
+
+	reasoningTokens := 0
+	if shouldEmitReasoning(r, req.Model) {
+		thoughts := []string{
+			"正在分析请求参数与上下文语义；",
+			"检查分布式限流与 Lua 预扣状态；",
+			"评估上游通道 TTFT/TPOT 负载评分；",
+			"开始流式输出最终回答。",
+		}
+		for _, th := range thoughts {
+			if !cancellableSleep(r.Context(), time.Duration(plan.tpotMs)*time.Millisecond) {
+				s.canceledStreams.Add(1)
+				return
+			}
+			reasoningTokens += 4
+			writeSSEData(w, domain.ChatStreamChunk{
+				ID:      streamID,
+				Object:  "chat.completion.chunk",
+				Created: created,
+				Model:   req.Model,
+				Choices: []domain.ChatStreamChoice{
+					{Index: 0, Delta: domain.ChatStreamDelta{ReasoningContent: th}},
+				},
+			})
+			flusher.Flush()
+		}
+	}
+
 	for i := 0; i < plan.tokens; i++ {
 		if plan.dropAfterChunks > 0 && i >= plan.dropAfterChunks {
 			s.abortMidStream(w)
@@ -350,6 +482,7 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 	if req.StreamOptions == nil || req.StreamOptions.IncludeUsage {
+		totalComp := plan.tokens + reasoningTokens
 		writeSSEData(w, domain.ChatStreamChunk{
 			ID:      streamID,
 			Object:  "chat.completion.chunk",
@@ -358,8 +491,8 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 			Choices: []domain.ChatStreamChoice{},
 			Usage: &domain.TokenUsage{
 				PromptTokens:     promptTokens,
-				CompletionTokens: plan.tokens,
-				TotalTokens:      promptTokens + plan.tokens,
+				CompletionTokens: totalComp,
+				TotalTokens:      promptTokens + totalComp,
 			},
 		})
 	}
@@ -372,12 +505,19 @@ type anthropicMessage struct {
 	Content any    `json:"content"`
 }
 
+type anthropicTool struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	InputSchema any    `json:"input_schema"`
+}
+
 type anthropicRequest struct {
 	Model     string             `json:"model"`
 	System    string             `json:"system,omitempty"`
 	Messages  []anthropicMessage `json:"messages"`
 	MaxTokens int                `json:"max_tokens"`
 	Stream    bool               `json:"stream,omitempty"`
+	Tools     []anthropicTool    `json:"tools,omitempty"`
 }
 
 func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
@@ -409,10 +549,35 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	wantToolUse := len(req.Tools) > 0 && !anthropicHasTrailingToolResult(req.Messages)
+
 	msgID := "msg_" + strings.ReplaceAll(idgen.NewUUIDv7(), "-", "")
 	if !req.Stream {
 		totalGenWait := time.Duration(plan.tpotMs*plan.tokens) * time.Millisecond
 		if !cancellableSleep(r.Context(), totalGenWait) {
+			return
+		}
+		if wantToolUse {
+			toolInput := buildMockToolArgsMap(req.Tools[0].Name, req.Tools[0].InputSchema)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id":          msgID,
+				"type":        "message",
+				"role":        "assistant",
+				"model":       req.Model,
+				"stop_reason": "tool_use",
+				"content": []map[string]any{
+					{
+						"type":  "tool_use",
+						"id":    "toolu_" + strings.ReplaceAll(idgen.NewUUIDv7(), "-", "")[:12],
+						"name":  req.Tools[0].Name,
+						"input": toolInput,
+					},
+				},
+				"usage": map[string]int{
+					"input_tokens":  inputTokens,
+					"output_tokens": 16,
+				},
+			})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -456,6 +621,41 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			},
 		},
 	})
+
+	if wantToolUse {
+		toolID := "toolu_" + strings.ReplaceAll(idgen.NewUUIDv7(), "-", "")[:12]
+		argsBytes, _ := json.Marshal(buildMockToolArgsMap(req.Tools[0].Name, req.Tools[0].InputSchema))
+		writeNamedSSE(w, "content_block_start", map[string]any{
+			"type":  "content_block_start",
+			"index": 0,
+			"content_block": map[string]any{
+				"type":  "tool_use",
+				"id":    toolID,
+				"name":  req.Tools[0].Name,
+				"input": map[string]any{},
+			},
+		})
+		flusher.Flush()
+		_ = cancellableSleep(r.Context(), time.Duration(plan.tpotMs)*time.Millisecond)
+		writeNamedSSE(w, "content_block_delta", map[string]any{
+			"type":  "content_block_delta",
+			"index": 0,
+			"delta": map[string]string{
+				"type":         "input_json_delta",
+				"partial_json": string(argsBytes),
+			},
+		})
+		writeNamedSSE(w, "content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
+		writeNamedSSE(w, "message_delta", map[string]any{
+			"type":  "message_delta",
+			"delta": map[string]any{"stop_reason": "tool_use", "stop_sequence": nil},
+			"usage": map[string]int{"output_tokens": 16},
+		})
+		writeNamedSSE(w, "message_stop", map[string]string{"type": "message_stop"})
+		flusher.Flush()
+		return
+	}
+
 	writeNamedSSE(w, "content_block_start", map[string]any{
 		"type":          "content_block_start",
 		"index":         0,
@@ -501,6 +701,235 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		"type": "message_stop",
 	})
 	flusher.Flush()
+}
+
+func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
+	s.totalRequests.Add(1)
+	var req domain.EmbeddingRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error())
+		return
+	}
+	if req.Model == "" {
+		req.Model = "text-embedding-3-small"
+	}
+	plan := s.buildRequestPlan(r, nil)
+	if s.maybeWriteInjectedError(w, plan, false) {
+		return
+	}
+	if !cancellableSleep(r.Context(), time.Duration(plan.ttftMs)*time.Millisecond) {
+		return
+	}
+
+	inputs := req.ParseInputs()
+	if len(inputs) == 0 {
+		inputs = []string{"empty"}
+	}
+	dims := 16
+	if req.Dimensions != nil && *req.Dimensions > 0 && *req.Dimensions <= 64 {
+		dims = *req.Dimensions
+	}
+
+	data := make([]domain.EmbeddingData, 0, len(inputs))
+	promptTokens := 0
+	for idx, text := range inputs {
+		promptTokens += max(2, utf8.RuneCountInString(text)/3)
+		vec := make([]float64, dims)
+		var norm float64
+		for j := 0; j < dims; j++ {
+			val := math.Sin(float64(idx+1)*0.7+float64(len(text)+j)*0.31) + math.Cos(float64(j)*0.19)
+			vec[j] = val
+			norm += val * val
+		}
+		inv := 1.0 / math.Sqrt(max(norm, 1e-9))
+		for j := range vec {
+			vec[j] = math.Round(vec[j]*inv*10000) / 10000
+		}
+		data = append(data, domain.EmbeddingData{
+			Object:    "embedding",
+			Index:     idx,
+			Embedding: vec,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, domain.EmbeddingResponse{
+		Object: "list",
+		Data:   data,
+		Model:  req.Model,
+		Usage: &domain.TokenUsage{
+			PromptTokens: promptTokens,
+			TotalTokens:  promptTokens,
+		},
+	})
+}
+
+func (s *Server) handleRerank(w http.ResponseWriter, r *http.Request) {
+	s.totalRequests.Add(1)
+	var req domain.RerankRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error())
+		return
+	}
+	if req.Model == "" {
+		req.Model = "bge-reranker-v2-m3"
+	}
+	plan := s.buildRequestPlan(r, nil)
+	if s.maybeWriteInjectedError(w, plan, false) {
+		return
+	}
+	if !cancellableSleep(r.Context(), time.Duration(plan.ttftMs)*time.Millisecond) {
+		return
+	}
+
+	queryRunes := []rune(strings.ToLower(req.Query))
+	results := make([]domain.RerankResultItem, 0, len(req.Documents))
+	totalTokens := max(2, utf8.RuneCountInString(req.Query)/3)
+
+	returnDocs := req.ReturnDocuments == nil || *req.ReturnDocuments
+	for idx, rawDoc := range req.Documents {
+		docText := stringifyRerankDoc(rawDoc)
+		totalTokens += max(2, utf8.RuneCountInString(docText)/3)
+		score := scoreOverlap(queryRunes, strings.ToLower(docText), idx)
+		item := domain.RerankResultItem{
+			Index:          idx,
+			RelevanceScore: score,
+		}
+		if returnDocs {
+			item.Document = rawDoc
+		}
+		results = append(results, item)
+	}
+
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].RelevanceScore != results[j].RelevanceScore {
+			return results[i].RelevanceScore > results[j].RelevanceScore
+		}
+		return results[i].Index < results[j].Index
+	})
+	if req.TopN != nil && *req.TopN > 0 && *req.TopN < len(results) {
+		results = results[:*req.TopN]
+	}
+
+	writeJSON(w, http.StatusOK, domain.RerankResponse{
+		ID:      "rerank-" + idgen.NewUUIDv7(),
+		Model:   req.Model,
+		Results: results,
+		Usage: &domain.TokenUsage{
+			PromptTokens: totalTokens,
+			TotalTokens:  totalTokens,
+		},
+	})
+}
+
+func shouldReturnToolCall(tools []domain.Tool, msgs []domain.ChatMessage) bool {
+	if len(tools) == 0 || len(msgs) == 0 {
+		return false
+	}
+	return !strings.EqualFold(msgs[len(msgs)-1].Role, "tool")
+}
+
+func anthropicHasTrailingToolResult(msgs []anthropicMessage) bool {
+	if len(msgs) == 0 {
+		return false
+	}
+	last := msgs[len(msgs)-1]
+	arr, ok := last.Content.([]any)
+	if !ok {
+		return false
+	}
+	for _, it := range arr {
+		if m, ok := it.(map[string]any); ok && m["type"] == "tool_result" {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldEmitReasoning(r *http.Request, model string) bool {
+	if v, ok := parseNonNegIntHeader(r, "X-Mock-Reasoning-Tokens"); ok && v > 0 {
+		return true
+	}
+	m := strings.ToLower(model)
+	return strings.Contains(m, "reasoner") || strings.Contains(m, "-r1")
+}
+
+func buildMockToolCall(tool domain.Tool) domain.ToolCall {
+	argsMap := buildMockToolArgsMap(tool.Function.Name, tool.Function.Parameters)
+	b, _ := json.Marshal(argsMap)
+	return domain.ToolCall{
+		ID:   "call_" + strings.ReplaceAll(idgen.NewUUIDv7(), "-", "")[:12],
+		Type: "function",
+		Function: domain.FunctionCall{
+			Name:      tool.Function.Name,
+			Arguments: string(b),
+		},
+	}
+}
+
+func buildMockToolArgsMap(toolName string, schema any) map[string]any {
+	out := map[string]any{}
+	if m, ok := schema.(map[string]any); ok {
+		if props, ok := m["properties"].(map[string]any); ok {
+			for k, rawProp := range props {
+				pMap, _ := rawProp.(map[string]any)
+				pType, _ := pMap["type"].(string)
+				switch pType {
+				case "integer", "number":
+					out[k] = 24
+				case "boolean":
+					out[k] = true
+				default:
+					switch strings.ToLower(k) {
+					case "city", "location":
+						out[k] = "深圳"
+					case "service", "target":
+						out[k] = "fluxgate-gateway"
+					default:
+						out[k] = toolName + "-sample"
+					}
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		out["query"] = "default"
+	}
+	return out
+}
+
+func stringifyRerankDoc(doc any) string {
+	switch v := doc.(type) {
+	case string:
+		return v
+	case map[string]any:
+		if txt, ok := v["text"].(string); ok {
+			return txt
+		}
+	}
+	b, _ := json.Marshal(doc)
+	return string(b)
+}
+
+func scoreOverlap(queryRunes []rune, lowerDoc string, idx int) float64 {
+	if len(queryRunes) == 0 || lowerDoc == "" {
+		return 0.1
+	}
+	hits := 0
+	for _, r := range queryRunes {
+		if r > ' ' && strings.ContainsRune(lowerDoc, r) {
+			hits++
+		}
+	}
+	base := float64(hits) / float64(len(queryRunes))
+	bonus := 0.0
+	if strings.Contains(lowerDoc, strings.ToLower(string(queryRunes))) {
+		bonus = 0.25
+	}
+	score := math.Min(0.9999, base*0.7+bonus+0.05-float64(idx)*0.005)
+	if score < 0.01 {
+		score = 0.01
+	}
+	return math.Round(score*10000) / 10000
 }
 
 func (s *Server) maybeWriteInjectedError(w http.ResponseWriter, plan requestPlan, anthropic bool) bool {

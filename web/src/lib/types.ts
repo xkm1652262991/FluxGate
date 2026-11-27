@@ -4,6 +4,7 @@ export interface HealthStatus {
   version: string;
   mode: string;
   role: string;
+  kafka_enabled?: boolean;
   request_id?: string;
 }
 
@@ -143,9 +144,47 @@ export interface MetricsOverview {
   channel_distribution: ChannelShare[];
 }
 
+export interface ToolCall {
+  index?: number;
+  id?: string;
+  type?: string;
+  function: {
+    name?: string;
+    arguments?: string;
+  };
+}
+
 export interface ChatMessage {
-  role: "system" | "user" | "assistant";
+  role: "system" | "user" | "assistant" | "tool";
   content: string;
+  reasoning_content?: string;
+  tool_calls?: ToolCall[];
+}
+
+export interface ModelPricing {
+  id: number;
+  model: string;
+  model_type: "chat" | "embedding" | "rerank" | string;
+  input_micro_per_1k: number;
+  output_micro_per_1k: number;
+  cached_input_micro_1k: number;
+  per_call_micro: number;
+  status: number;
+  updated_at: string;
+}
+
+export interface EmbeddingResponse {
+  object: string;
+  data: Array<{ object: string; index: number; embedding: number[] | string }>;
+  model: string;
+  usage?: { prompt_tokens: number; total_tokens: number };
+}
+
+export interface RerankResponse {
+  id?: string;
+  model: string;
+  results: Array<{ index: number; relevance_score: number; document?: unknown }>;
+  usage?: { prompt_tokens: number; total_tokens: number };
 }
 
 export interface StreamTelemetry {

@@ -4,11 +4,15 @@ import type {
   ChannelRuntimeStat,
   ChatMessage,
   CreateAPIKeyResponse,
+  EmbeddingResponse,
   HealthStatus,
   MetricsOverview,
+  ModelPricing,
   QuotaLedgerEntry,
+  RerankResponse,
   StreamTelemetry,
   Tenant,
+  ToolCall,
   UsageLog,
 } from "./types";
 
@@ -74,7 +78,7 @@ async function adminFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     if (typeof window !== "undefined") {
       window.location.href = "/login";
     }
-    throw new ApiError(401, "unauthorized", "Admin session expired");
+    throw new ApiError(401, "unauthorized", "登录态已过期，请重新登录");
   }
 
   const text = await resp.text();
@@ -100,7 +104,7 @@ async function adminFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export async function fetchHealth(): Promise<HealthStatus> {
   const resp = await fetch(`${API_BASE}/healthz`, { cache: "no-store" });
-  if (!resp.ok) throw new Error(`Health check failed: ${resp.status}`);
+  if (!resp.ok) throw new Error(`健康检查失败：${resp.status}`);
   return (await resp.json()) as HealthStatus;
 }
 
@@ -261,6 +265,30 @@ export async function listLedgerEntries(tenantId?: number, limit = 50): Promise<
   return res.items || [];
 }
 
+export async function listModelPricings(): Promise<ModelPricing[]> {
+  const res = await adminFetch<{ items: ModelPricing[] }>("/api/admin/pricings");
+  return res.items || [];
+}
+
+export async function upsertModelPricing(payload: {
+  model: string;
+  model_type: string;
+  input_micro_per_1k: number;
+  output_micro_per_1k: number;
+  cached_input_micro_1k: number;
+  per_call_micro: number;
+  status?: number;
+}): Promise<ModelPricing> {
+  return adminFetch<ModelPricing>("/api/admin/pricings", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteModelPricing(id: number): Promise<void> {
+  await adminFetch(`/api/admin/pricings/${id}`, { method: "DELETE" });
+}
+
 export function calculateEstimatedQuota(
   model: string,
   tierGroup: string,
@@ -289,9 +317,12 @@ export async function streamChatCompletion(params: {
   messages: ChatMessage[];
   stream: boolean;
   maxTokens?: number;
+  tools?: unknown[];
   mockHeaders?: Record<string, string>;
   signal?: AbortSignal;
   onDelta: (deltaText: string) => void;
+  onReasoningDelta?: (reasoningText: string) => void;
+  onToolCalls?: (toolCalls: ToolCall[]) => void;
   onTelemetry: (telemetry: StreamTelemetry) => void;
 }): Promise<StreamTelemetry> {
   const startedAt = performance.now();
@@ -321,7 +352,11 @@ export async function streamChatCompletion(params: {
 
   const body: Record<string, unknown> = {
     model: params.model,
-    messages: params.messages,
+    messages: params.messages.map((m) => ({
+      role: m.role,
+      content: m.content,
+      ...(m.tool_calls && m.tool_calls.length > 0 ? { tool_calls: m.tool_calls } : {}),
+    })),
     stream: params.stream,
   };
   if (params.stream) {
@@ -329,6 +364,9 @@ export async function streamChatCompletion(params: {
   }
   if (params.maxTokens && params.maxTokens > 0) {
     body.max_tokens = params.maxTokens;
+  }
+  if (params.tools && params.tools.length > 0) {
+    body.tools = params.tools;
   }
 
   const resp = await fetch(`${API_BASE}/v1/chat/completions`, {
@@ -363,10 +401,19 @@ export async function streamChatCompletion(params: {
 
   if (!params.stream) {
     const data = (await resp.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
+      choices?: Array<{
+        message?: { content?: string; reasoning_content?: string; tool_calls?: ToolCall[] };
+      }>;
       usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
     };
-    const text = data.choices?.[0]?.message?.content || "";
+    const msgObj = data.choices?.[0]?.message;
+    if (msgObj?.reasoning_content && params.onReasoningDelta) {
+      params.onReasoningDelta(msgObj.reasoning_content);
+    }
+    if (msgObj?.tool_calls && msgObj.tool_calls.length > 0 && params.onToolCalls) {
+      params.onToolCalls(msgObj.tool_calls);
+    }
+    const text = msgObj?.content || "";
     if (text) params.onDelta(text);
     telemetry.promptTokens = data.usage?.prompt_tokens || 0;
     telemetry.completionTokens = data.usage?.completion_tokens || 0;
@@ -384,13 +431,14 @@ export async function streamChatCompletion(params: {
 
   const reader = resp.body?.getReader();
   if (!reader) {
-    throw new Error("ReadableStream not available in browser response");
+    throw new Error("当前浏览器响应不支持流式读取");
   }
 
   const decoder = new TextDecoder();
   let buffer = "";
   let firstDeltaAt = 0;
   let chunkCount = 0;
+  const toolAcc: Record<number, ToolCall> = {};
 
   while (true) {
     const { value, done } = await reader.read();
@@ -407,7 +455,9 @@ export async function streamChatCompletion(params: {
 
       interface SSEChunkPayload {
         error?: { message?: string };
-        choices?: Array<{ delta?: { content?: string } }>;
+        choices?: Array<{
+          delta?: { content?: string; reasoning_content?: string; tool_calls?: ToolCall[] };
+        }>;
         usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
       }
       let chunk: SSEChunkPayload | null = null;
@@ -425,7 +475,34 @@ export async function streamChatCompletion(params: {
         throw new Error(chunk.error.message);
       }
 
-      const delta = chunk.choices?.[0]?.delta?.content || "";
+      const d = chunk.choices?.[0]?.delta;
+      const reasoningDelta = d?.reasoning_content || "";
+      if (reasoningDelta && params.onReasoningDelta) {
+        if (firstDeltaAt === 0) firstDeltaAt = performance.now();
+        chunkCount++;
+        params.onReasoningDelta(reasoningDelta);
+      }
+      if (d?.tool_calls && d.tool_calls.length > 0 && params.onToolCalls) {
+        if (firstDeltaAt === 0) firstDeltaAt = performance.now();
+        chunkCount++;
+        for (const tc of d.tool_calls) {
+          const idx = tc.index ?? 0;
+          const prev = toolAcc[idx] || {
+            index: idx,
+            id: tc.id || "",
+            type: tc.type || "function",
+            function: { name: "", arguments: "" },
+          };
+          if (tc.id) prev.id = tc.id;
+          if (tc.type) prev.type = tc.type;
+          if (tc.function?.name) prev.function.name = (prev.function.name || "") + tc.function.name;
+          if (tc.function?.arguments) prev.function.arguments = (prev.function.arguments || "") + tc.function.arguments;
+          toolAcc[idx] = prev;
+        }
+        params.onToolCalls(Object.values(toolAcc));
+      }
+
+      const delta = d?.content || "";
       if (delta) {
         if (firstDeltaAt === 0) {
           firstDeltaAt = performance.now();
@@ -461,6 +538,68 @@ export async function streamChatCompletion(params: {
   return telemetry;
 }
 
+export async function callEmbeddings(params: {
+  apiKey: string;
+  model: string;
+  input: string[];
+}): Promise<{ data: EmbeddingResponse; requestId: string; channelId: number; provider: string; ttftMs: number; reservedQuota: number }> {
+  const resp = await fetch(`${API_BASE}/v1/embeddings`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${params.apiKey.trim()}`,
+    },
+    body: JSON.stringify({ model: params.model, input: params.input }),
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(text || `HTTP ${resp.status}`);
+  }
+  return {
+    data: JSON.parse(text) as EmbeddingResponse,
+    requestId: resp.headers.get("X-FluxGate-Request-Id") || "",
+    channelId: Number(resp.headers.get("X-FluxGate-Channel-Id") || 0),
+    provider: resp.headers.get("X-FluxGate-Provider") || "",
+    ttftMs: Number(resp.headers.get("X-FluxGate-TTFT-Ms") || 0),
+    reservedQuota: Number(resp.headers.get("X-FluxGate-Reserved-Quota") || 0),
+  };
+}
+
+export async function callRerank(params: {
+  apiKey: string;
+  model: string;
+  query: string;
+  documents: string[];
+  topN?: number;
+}): Promise<{ data: RerankResponse; requestId: string; channelId: number; provider: string; ttftMs: number; reservedQuota: number }> {
+  const resp = await fetch(`${API_BASE}/v1/rerank`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${params.apiKey.trim()}`,
+    },
+    body: JSON.stringify({
+      model: params.model,
+      query: params.query,
+      documents: params.documents,
+      top_n: params.topN || params.documents.length,
+      return_documents: true,
+    }),
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(text || `HTTP ${resp.status}`);
+  }
+  return {
+    data: JSON.parse(text) as RerankResponse,
+    requestId: resp.headers.get("X-FluxGate-Request-Id") || "",
+    channelId: Number(resp.headers.get("X-FluxGate-Channel-Id") || 0),
+    provider: resp.headers.get("X-FluxGate-Provider") || "",
+    ttftMs: Number(resp.headers.get("X-FluxGate-TTFT-Ms") || 0),
+    reservedQuota: Number(resp.headers.get("X-FluxGate-Reserved-Quota") || 0),
+  };
+}
+
 export async function bootstrapDemoTopology(): Promise<{ rawKey: string; channelsCreated: number }> {
   const existingChannels = await listChannels();
   let created = 0;
@@ -470,7 +609,7 @@ export async function bootstrapDemoTopology(): Promise<{ rawKey: string; channel
       provider_type: "openai",
       base_url: "http://127.0.0.1:19090",
       api_key: "sk-mock-openai-primary",
-      models: ["gpt-4o", "gpt-4o-mini", "deepseek-chat"],
+      models: ["gpt-4o", "gpt-4o-mini", "deepseek-chat", "deepseek-reasoner", "text-embedding-3-small", "bge-reranker-v2-m3"],
       tier_groups: ["default", "vip", "enterprise"],
       priority: 10,
       weight: 100,
@@ -489,8 +628,9 @@ export async function bootstrapDemoTopology(): Promise<{ rawKey: string; channel
     created = 2;
   }
 
+  const existingKeys = await listAPIKeys(1);
   let rawKey = getSavedPlaygroundKey();
-  if (!rawKey) {
+  if (!rawKey || existingKeys.length === 0) {
     const keyRes = await createAPIKey({
       tenant_id: 1,
       name: "demo-playground-key",

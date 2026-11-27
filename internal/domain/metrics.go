@@ -102,9 +102,9 @@ func ComputeMetricsOverview(samples []MetricSample, since time.Time) *MetricsOve
 	if len(allTTFTs) > 0 {
 		sort.Ints(allTTFTs)
 		ov.AvgTTFTMs = float64(allTTFTSum) / float64(len(allTTFTs))
-		ov.P50TTFTMs = percentileSorted(allTTFTs, 0.50)
-		ov.P95TTFTMs = percentileSorted(allTTFTs, 0.95)
-		ov.P99TTFTMs = percentileSorted(allTTFTs, 0.99)
+		ov.P50TTFTMs = PercentileSorted(allTTFTs, 0.50)
+		ov.P95TTFTMs = PercentileSorted(allTTFTs, 0.95)
+		ov.P99TTFTMs = PercentileSorted(allTTFTs, 0.99)
 	}
 
 	buckets := make([]*bucketAccumulator, 0, len(bucketMap))
@@ -122,7 +122,7 @@ func ComputeMetricsOverview(samples []MetricSample, since time.Time) *MetricsOve
 		if len(b.ttfts) > 0 {
 			sort.Ints(b.ttfts)
 			pt.AvgTTFTMs = float64(b.ttftSum) / float64(len(b.ttfts))
-			pt.P95TTFTMs = percentileSorted(b.ttfts, 0.95)
+			pt.P95TTFTMs = PercentileSorted(b.ttfts, 0.95)
 		}
 		ov.TimeSeries = append(ov.TimeSeries, pt)
 	}
@@ -141,7 +141,8 @@ func ComputeMetricsOverview(samples []MetricSample, since time.Time) *MetricsOve
 	return ov
 }
 
-func percentileSorted(sorted []int, p float64) int {
+// PercentileSorted returns the value at percentile p in [0,1] from an ascending slice.
+func PercentileSorted(sorted []int, p float64) int {
 	if len(sorted) == 0 {
 		return 0
 	}

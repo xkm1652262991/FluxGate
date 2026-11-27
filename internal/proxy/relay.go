@@ -25,6 +25,15 @@ import (
 
 const maxFailoverAttempts = 3
 
+type admittedRequest struct {
+	reqID         string
+	key           *domain.APIKey
+	tenant        *domain.Tenant
+	pricing       *domain.ModelPricing
+	reservedQuota int64
+	reqStart      time.Time
+}
+
 // RelayHandler handles OpenAI-compatible data-plane traffic (/v1/chat/completions, /v1/models).
 type RelayHandler struct {
 	cache       *cache.Manager
@@ -162,17 +171,7 @@ func (h *RelayHandler) HandleModels(w http.ResponseWriter, r *http.Request) {
 // HandleChatCompletions serves POST /v1/chat/completions for both non-streaming and SSE streaming calls.
 func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	reqStart := time.Now()
-	reqID := logger.RequestIDFromContext(r.Context())
-	if reqID == "" {
-		reqID = idgen.NewUUIDv7()
-		w.Header().Set("X-FluxGate-Request-Id", reqID)
-	}
-
-	key, tenant, gErr := h.authenticate(r)
-	if gErr != nil {
-		gErr.WriteJSON(w)
-		return
-	}
+	reqID := ensureRequestID(w, r)
 
 	var req domain.ChatCompletionRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024*1024)).Decode(&req); err != nil {
@@ -187,58 +186,17 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		domain.ErrInvalidRequest("messages field must not be empty", nil).WriteJSON(w)
 		return
 	}
-	if len(key.AllowedModels) > 0 && !slices.Contains(key.AllowedModels, req.Model) {
-		domain.ErrForbidden("model_not_allowed", fmt.Sprintf("model %q is not allowed for this API key", req.Model)).WriteJSON(w)
+
+	estPromptTokens := EstimatePromptTokens(req.Messages, req.Tools)
+	adm, ok := h.admitRequest(w, r, reqID, reqStart, req.Model, estPromptTokens, func(mp *domain.ModelPricing) int64 {
+		return EstimateReserveQuota(&req, "", estPromptTokens, mp)
+	})
+	if !ok {
 		return
 	}
 
-	// Stage 2 baseline quota guard (when Stage 3 Lua QuotaManager is attached, Reserve enforces atomically).
-	if h.quotaMgr == nil {
-		if tenant.AvailableQuota() <= 0 {
-			domain.ErrInsufficientQuota("tenant quota exhausted").WriteJSON(w)
-			return
-		}
-		if !key.IsUnlimited() && key.UsedQuota >= key.QuotaLimit {
-			domain.ErrInsufficientQuota("API key quota limit exhausted").WriteJSON(w)
-			return
-		}
-	}
-
-	estPromptTokens := EstimatePromptTokens(req.Messages)
-	if h.rateLimiter != nil {
-		rlRes, err := h.rateLimiter.Acquire(r.Context(), reqID, tenant, key, estPromptTokens)
-		if err != nil {
-			domain.ErrUpstreamFailure("rate limit check error", err).WriteJSON(w)
-			return
-		}
-		if !rlRes.Allowed {
-			if rlRes.RetryAfterSec > 0 {
-				w.Header().Set("Retry-After", strconv.Itoa(rlRes.RetryAfterSec))
-			}
-			domain.ErrRateLimited(rlRes.RejectReason, "rate limit exceeded: "+rlRes.RejectReason).WriteJSON(w)
-			return
-		}
-	}
-
-	var reservedQuota int64
-	if h.quotaMgr != nil {
-		reservedQuota = EstimateReserveQuota(&req, tenant.TierGroup, estPromptTokens)
-		resv, err := h.quotaMgr.Reserve(r.Context(), reqID, tenant.ID, key.ID, reservedQuota)
-		if err != nil {
-			if h.rateLimiter != nil {
-				_ = h.rateLimiter.Complete(context.Background(), reqID, tenant.ID, key.ID, 0)
-			}
-			var gwErr *domain.GatewayError
-			if errors.As(err, &gwErr) {
-				gwErr.WriteJSON(w)
-				return
-			}
-			domain.ErrInsufficientQuota("quota reservation failed").WriteJSON(w)
-			return
-		}
-		reservedQuota = resv.ReservedQuota
-	}
-
+	reservedQuota := adm.reservedQuota
+	key, tenant, mp := adm.key, adm.tenant, adm.pricing
 	excluded := make(map[uint64]struct{}, maxFailoverAttempts)
 	var lastErr *domain.GatewayError
 	retryCount := 0
@@ -288,7 +246,7 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		if doErr != nil {
 			h.balancer.ReleaseInflight(ch.ID)
 			if r.Context().Err() != nil {
-				h.cleanupPreResponseAbort(reqID, tenant.ID, key.ID, ch, actualModel, req, reservedQuota, retryCount, reqStart, "client_canceled")
+				h.cleanupPreResponseAbort(reqID, tenant.ID, key.ID, ch, actualModel, req.Model, req.Stream, reservedQuota, retryCount, reqStart, "client_canceled")
 				return
 			}
 			h.balancer.ReportFailure(ch.ID, http.StatusBadGateway, 0, false)
@@ -322,11 +280,11 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		}
 
 		if !req.Stream {
-			h.handleNonStreamSuccess(w, r, resp, adp, ch, tenant, key, req, actualModel, reqID, estPromptTokens, reservedQuota, retryCount, attemptStart, reqStart)
+			h.handleNonStreamSuccess(w, r, resp, adp, ch, tenant, key, mp, req, actualModel, reqID, estPromptTokens, reservedQuota, retryCount, attemptStart, reqStart)
 			return
 		}
 
-		completed, streamErr := h.handleStreamAttempt(w, r, resp, adp, ch, tenant, key, req, actualModel, reqID, estPromptTokens, reservedQuota, retryCount, attemptStart, reqStart)
+		completed, streamErr := h.handleStreamAttempt(w, r, resp, adp, ch, tenant, key, mp, req, actualModel, reqID, estPromptTokens, reservedQuota, retryCount, attemptStart, reqStart)
 		if completed {
 			return
 		}
@@ -335,22 +293,128 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		retryCount++
 	}
 
+	h.finishFailedRequest(w, reqID, tenant.ID, key.ID, req.Model, req.Stream, reservedQuota, retryCount, reqStart, lastErr)
+}
+
+func ensureRequestID(w http.ResponseWriter, r *http.Request) string {
+	reqID := logger.RequestIDFromContext(r.Context())
+	if reqID == "" {
+		reqID = idgen.NewUUIDv7()
+		w.Header().Set("X-FluxGate-Request-Id", reqID)
+	}
+	return reqID
+}
+
+func (h *RelayHandler) admitRequest(
+	w http.ResponseWriter,
+	r *http.Request,
+	reqID string,
+	reqStart time.Time,
+	model string,
+	estPromptTokens int,
+	calcReserve func(mp *domain.ModelPricing) int64,
+) (*admittedRequest, bool) {
+	key, tenant, gErr := h.authenticate(r)
+	if gErr != nil {
+		gErr.WriteJSON(w)
+		return nil, false
+	}
+	if len(key.AllowedModels) > 0 && !slices.Contains(key.AllowedModels, model) {
+		domain.ErrForbidden("model_not_allowed", fmt.Sprintf("model %q is not allowed for this API key", model)).WriteJSON(w)
+		return nil, false
+	}
+
+	if h.quotaMgr == nil {
+		if tenant.AvailableQuota() <= 0 {
+			domain.ErrInsufficientQuota("tenant quota exhausted").WriteJSON(w)
+			return nil, false
+		}
+		if !key.IsUnlimited() && key.UsedQuota >= key.QuotaLimit {
+			domain.ErrInsufficientQuota("API key quota limit exhausted").WriteJSON(w)
+			return nil, false
+		}
+	}
+
+	mp, _ := h.cache.GetModelPricing(r.Context(), model)
+
+	if h.rateLimiter != nil {
+		rlRes, err := h.rateLimiter.Acquire(r.Context(), reqID, tenant, key, estPromptTokens)
+		if err != nil {
+			domain.ErrUpstreamFailure("rate limit check error", err).WriteJSON(w)
+			return nil, false
+		}
+		if !rlRes.Allowed {
+			if rlRes.RetryAfterSec > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(rlRes.RetryAfterSec))
+			}
+			domain.ErrRateLimited(rlRes.RejectReason, "rate limit exceeded: "+rlRes.RejectReason).WriteJSON(w)
+			return nil, false
+		}
+	}
+
+	var reservedQuota int64
 	if h.quotaMgr != nil {
-		_ = h.quotaMgr.Release(context.Background(), reqID, tenant.ID, key.ID)
+		// Recompute reserve with tenant tier discount accurately.
+		reservedQuota = calcReserve(mp)
+		if reservedQuota > 0 {
+			reservedQuota = int64(float64(reservedQuota)*groupDiscountMultiplier(tenant.TierGroup) + 0.9999)
+		}
+		if reservedQuota < 1 {
+			reservedQuota = 1
+		}
+		resv, err := h.quotaMgr.Reserve(r.Context(), reqID, tenant.ID, key.ID, reservedQuota)
+		if err != nil {
+			if h.rateLimiter != nil {
+				_ = h.rateLimiter.Complete(context.Background(), reqID, tenant.ID, key.ID, 0)
+			}
+			var gwErr *domain.GatewayError
+			if errors.As(err, &gwErr) {
+				gwErr.WriteJSON(w)
+				return nil, false
+			}
+			domain.ErrInsufficientQuota("quota reservation failed").WriteJSON(w)
+			return nil, false
+		}
+		reservedQuota = resv.ReservedQuota
+	}
+
+	return &admittedRequest{
+		reqID:         reqID,
+		key:           key,
+		tenant:        tenant,
+		pricing:       mp,
+		reservedQuota: reservedQuota,
+		reqStart:      reqStart,
+	}, true
+}
+
+func (h *RelayHandler) finishFailedRequest(
+	w http.ResponseWriter,
+	reqID string,
+	tenantID, keyID uint64,
+	model string,
+	isStream bool,
+	reservedQuota int64,
+	retryCount int,
+	reqStart time.Time,
+	lastErr *domain.GatewayError,
+) {
+	if h.quotaMgr != nil {
+		_ = h.quotaMgr.Release(context.Background(), reqID, tenantID, keyID)
 	}
 	if h.rateLimiter != nil {
-		_ = h.rateLimiter.Complete(context.Background(), reqID, tenant.ID, key.ID, 0)
+		_ = h.rateLimiter.Complete(context.Background(), reqID, tenantID, keyID, 0)
 	}
 	if lastErr == nil {
-		lastErr = domain.ErrNoHealthyChannel(req.Model)
+		lastErr = domain.ErrNoHealthyChannel(model)
 	}
 	h.emitUsageEvent(domain.UsageSettledEvent{
 		RequestID:      reqID,
-		TenantID:       tenant.ID,
-		APIKeyID:       key.ID,
-		RequestedModel: req.Model,
-		ActualModel:    req.Model,
-		IsStream:       req.Stream,
+		TenantID:       tenantID,
+		APIKeyID:       keyID,
+		RequestedModel: model,
+		ActualModel:    model,
+		IsStream:       isStream,
 		StatusCode:     lastErr.HTTPStatus,
 		ReservedQuota:  reservedQuota,
 		TotalLatencyMs: int(time.Since(reqStart).Milliseconds()),
@@ -370,6 +434,7 @@ func (h *RelayHandler) handleNonStreamSuccess(
 	ch *domain.Channel,
 	tenant *domain.Tenant,
 	key *domain.APIKey,
+	mp *domain.ModelPricing,
 	req domain.ChatCompletionRequest,
 	actualModel string,
 	reqID string,
@@ -398,11 +463,15 @@ func (h *RelayHandler) handleNonStreamSuccess(
 
 	promptTokens := estPromptTokens
 	compTokens := 0
+	cachedTokens := 0
 	if parsed.Usage != nil {
 		if parsed.Usage.PromptTokens > 0 {
 			promptTokens = parsed.Usage.PromptTokens
 		}
 		compTokens = parsed.Usage.CompletionTokens
+		if parsed.Usage.PromptTokensDetails != nil {
+			cachedTokens = parsed.Usage.PromptTokensDetails.CachedTokens
+		}
 	}
 	tpotMs := 0.0
 	if compTokens > 0 {
@@ -410,7 +479,7 @@ func (h *RelayHandler) handleNonStreamSuccess(
 	}
 	h.balancer.ReportSuccess(ch.ID, float64(ttftMs), tpotMs)
 
-	costQuota := CalculateQuota(req.Model, tenant.TierGroup, promptTokens, compTokens)
+	costQuota := CalculateQuotaWithPricing(mp, req.Model, tenant.TierGroup, promptTokens, compTokens, cachedTokens)
 	if h.quotaMgr != nil {
 		_ = h.quotaMgr.Settle(context.Background(), reqID, tenant.ID, key.ID, costQuota)
 	}
@@ -454,6 +523,7 @@ func (h *RelayHandler) handleStreamAttempt(
 	ch *domain.Channel,
 	tenant *domain.Tenant,
 	key *domain.APIKey,
+	mp *domain.ModelPricing,
 	req domain.ChatCompletionRequest,
 	actualModel string,
 	reqID string,
@@ -480,6 +550,7 @@ func (h *RelayHandler) handleStreamAttempt(
 		firstChunkAt      time.Time
 		promptTokens      int
 		completionTokens  int
+		cachedTokens      int
 		deltaTextRunes    int
 		sawUsageChunk     bool
 		finishStatus      = "ok"
@@ -508,6 +579,9 @@ func (h *RelayHandler) handleStreamAttempt(
 			}
 			if ev.Usage.CompletionTokens > 0 {
 				completionTokens = ev.Usage.CompletionTokens
+			}
+			if ev.Usage.PromptTokensDetails != nil && ev.Usage.PromptTokensDetails.CachedTokens > 0 {
+				cachedTokens = ev.Usage.PromptTokensDetails.CachedTokens
 			}
 			if ev.Chunk != nil && ev.Chunk.Usage != nil && ev.Usage.TotalTokens > 0 {
 				sawUsageChunk = true
@@ -540,7 +614,7 @@ func (h *RelayHandler) handleStreamAttempt(
 	if !firstChunkFlushed {
 		h.balancer.ReportFailure(ch.ID, http.StatusBadGateway, 0, false)
 		if r.Context().Err() != nil {
-			h.cleanupPreResponseAbort(reqID, tenant.ID, key.ID, ch, actualModel, req, reservedQuota, retryCount, reqStart, "client_canceled")
+			h.cleanupPreResponseAbort(reqID, tenant.ID, key.ID, ch, actualModel, req.Model, req.Stream, reservedQuota, retryCount, reqStart, "client_canceled")
 			return true, nil
 		}
 		return false, domain.ErrUpstreamFailure("upstream closed stream before first chunk", scanErr)
@@ -573,7 +647,7 @@ func (h *RelayHandler) handleStreamAttempt(
 		h.balancer.ReportSuccess(ch.ID, float64(ttftMs), tpotMs)
 	}
 
-	costQuota := CalculateQuota(req.Model, tenant.TierGroup, promptTokens, completionTokens)
+	costQuota := CalculateQuotaWithPricing(mp, req.Model, tenant.TierGroup, promptTokens, completionTokens, cachedTokens)
 	if h.quotaMgr != nil {
 		_ = h.quotaMgr.Settle(context.Background(), reqID, tenant.ID, key.ID, costQuota)
 	}
@@ -634,7 +708,8 @@ func (h *RelayHandler) cleanupPreResponseAbort(
 	tenantID, keyID uint64,
 	ch *domain.Channel,
 	actualModel string,
-	req domain.ChatCompletionRequest,
+	reqModel string,
+	isStream bool,
 	reservedQuota int64,
 	retryCount int,
 	reqStart time.Time,
@@ -652,9 +727,9 @@ func (h *RelayHandler) cleanupPreResponseAbort(
 		APIKeyID:       keyID,
 		ChannelID:      ch.ID,
 		ProviderType:   ch.ProviderType,
-		RequestedModel: req.Model,
+		RequestedModel: reqModel,
 		ActualModel:    actualModel,
-		IsStream:       req.Stream,
+		IsStream:       isStream,
 		StatusCode:     499,
 		ReservedQuota:  reservedQuota,
 		TotalLatencyMs: int(time.Since(reqStart).Milliseconds()),

@@ -1,7 +1,11 @@
 // Package domain defines core business entities, wire DTOs, error types, and subsystem contracts.
 package domain
 
-import "time"
+import (
+	"encoding/json"
+	"strings"
+	"time"
+)
 
 // MicroQuotaPerUSD defines the integer billing resolution: 1 USD = 500,000 micro_quota.
 const MicroQuotaPerUSD int64 = 500_000
@@ -155,17 +159,152 @@ type UsageSettledEvent struct {
 	CreatedAt        time.Time `json:"created_at"`
 }
 
-// TokenUsage mirrors OpenAI's token usage object.
-type TokenUsage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
+// PromptTokensDetails breaks down cached input token usage.
+type PromptTokensDetails struct {
+	CachedTokens int `json:"cached_tokens,omitempty"`
 }
 
-// ChatMessage represents a single message in an OpenAI chat completion request/response.
+// TokenUsage mirrors OpenAI's token usage object.
+type TokenUsage struct {
+	PromptTokens        int                  `json:"prompt_tokens"`
+	CompletionTokens    int                  `json:"completion_tokens"`
+	TotalTokens         int                  `json:"total_tokens"`
+	PromptTokensDetails *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+}
+
+// ImageURL models an OpenAI multimodal image reference (URL or base64 data URI).
+type ImageURL struct {
+	URL    string `json:"url,omitempty"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// ContentPart represents a single multimodal content block (text or image_url).
+type ContentPart struct {
+	Type     string    `json:"type"`
+	Text     string    `json:"text,omitempty"`
+	ImageURL *ImageURL `json:"image_url,omitempty"`
+}
+
+// ToolFunction describes a callable tool/function schema.
+type ToolFunction struct {
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+	Parameters  any    `json:"parameters,omitempty"`
+}
+
+// Tool declares an OpenAI-compatible tool definition.
+type Tool struct {
+	Type     string       `json:"type"`
+	Function ToolFunction `json:"function"`
+}
+
+// FunctionCall holds the function name and serialized JSON arguments of a tool call.
+type FunctionCall struct {
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+}
+
+// ToolCall represents a single model-emitted function/tool invocation (streaming or non-streaming).
+type ToolCall struct {
+	Index    *int         `json:"index,omitempty"`
+	ID       string       `json:"id,omitempty"`
+	Type     string       `json:"type,omitempty"`
+	Function FunctionCall `json:"function"`
+}
+
+// ResponseFormat constrains the output structure (e.g., json_object or json_schema).
+type ResponseFormat struct {
+	Type       string `json:"type,omitempty"`
+	JSONSchema any    `json:"json_schema,omitempty"`
+}
+
+// ChatMessage represents a single message in an OpenAI chat completion request/response,
+// supporting plain text, multimodal content arrays, reasoning tokens, and tool calls.
 type ChatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role             string        `json:"role"`
+	Content          string        `json:"-"`
+	ContentParts     []ContentPart `json:"-"`
+	ReasoningContent string        `json:"reasoning_content,omitempty"`
+	Name             string        `json:"name,omitempty"`
+	ToolCalls        []ToolCall    `json:"tool_calls,omitempty"`
+	ToolCallID       string        `json:"tool_call_id,omitempty"`
+}
+
+// MarshalJSON encodes ChatMessage while supporting string, null (for tool_calls), and multimodal array content.
+func (m ChatMessage) MarshalJSON() ([]byte, error) {
+	var wire struct {
+		Role             string     `json:"role"`
+		Content          any        `json:"content"`
+		ReasoningContent string     `json:"reasoning_content,omitempty"`
+		Name             string     `json:"name,omitempty"`
+		ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+		ToolCallID       string     `json:"tool_call_id,omitempty"`
+	}
+	wire.Role = m.Role
+	wire.ReasoningContent = m.ReasoningContent
+	wire.Name = m.Name
+	wire.ToolCalls = m.ToolCalls
+	wire.ToolCallID = m.ToolCallID
+	switch {
+	case len(m.ContentParts) > 0:
+		wire.Content = m.ContentParts
+	case m.Content == "" && len(m.ToolCalls) > 0 && strings.EqualFold(m.Role, "assistant"):
+		wire.Content = nil
+	default:
+		wire.Content = m.Content
+	}
+	return json.Marshal(&wire)
+}
+
+// UnmarshalJSON decodes ChatMessage accepting string, null, or []ContentPart in the content field.
+func (m *ChatMessage) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Role             string          `json:"role"`
+		Content          json.RawMessage `json:"content"`
+		ReasoningContent string          `json:"reasoning_content"`
+		Name             string          `json:"name"`
+		ToolCalls        []ToolCall      `json:"tool_calls"`
+		ToolCallID       string          `json:"tool_call_id"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	m.Role = wire.Role
+	m.ReasoningContent = wire.ReasoningContent
+	m.Name = wire.Name
+	m.ToolCalls = wire.ToolCalls
+	m.ToolCallID = wire.ToolCallID
+	m.Content = ""
+	m.ContentParts = nil
+
+	trimmed := strings.TrimSpace(string(wire.Content))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, `"`) {
+		var s string
+		if err := json.Unmarshal(wire.Content, &s); err != nil {
+			return err
+		}
+		m.Content = s
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var parts []ContentPart
+		if err := json.Unmarshal(wire.Content, &parts); err != nil {
+			return err
+		}
+		m.ContentParts = parts
+		var sb strings.Builder
+		for _, p := range parts {
+			if p.Type == "text" && p.Text != "" {
+				sb.WriteString(p.Text)
+			}
+		}
+		m.Content = sb.String()
+		return nil
+	}
+	return nil
 }
 
 // StreamOptions mirrors OpenAI's stream_options field.
@@ -175,13 +314,18 @@ type StreamOptions struct {
 
 // ChatCompletionRequest models an OpenAI-compatible chat completion payload.
 type ChatCompletionRequest struct {
-	Model         string         `json:"model"`
-	Messages      []ChatMessage  `json:"messages"`
-	Stream        bool           `json:"stream,omitempty"`
-	MaxTokens     *int           `json:"max_tokens,omitempty"`
-	Temperature   *float64       `json:"temperature,omitempty"`
-	TopP          *float64       `json:"top_p,omitempty"`
-	StreamOptions *StreamOptions `json:"stream_options,omitempty"`
+	Model             string          `json:"model"`
+	Messages          []ChatMessage   `json:"messages"`
+	Stream            bool            `json:"stream,omitempty"`
+	MaxTokens         *int            `json:"max_tokens,omitempty"`
+	Temperature       *float64        `json:"temperature,omitempty"`
+	TopP              *float64        `json:"top_p,omitempty"`
+	StreamOptions     *StreamOptions  `json:"stream_options,omitempty"`
+	Tools             []Tool          `json:"tools,omitempty"`
+	ToolChoice        any             `json:"tool_choice,omitempty"`
+	ParallelToolCalls *bool           `json:"parallel_tool_calls,omitempty"`
+	ResponseFormat    *ResponseFormat `json:"response_format,omitempty"`
+	Stop              any             `json:"stop,omitempty"`
 }
 
 // ChatChoice represents a single completion choice in a non-streaming response.
@@ -201,10 +345,12 @@ type ChatCompletionResponse struct {
 	Usage   *TokenUsage  `json:"usage,omitempty"`
 }
 
-// ChatStreamDelta holds incremental token text in an SSE chunk.
+// ChatStreamDelta holds incremental token text, reasoning text, or tool call arguments in an SSE chunk.
 type ChatStreamDelta struct {
-	Role    string `json:"role,omitempty"`
-	Content string `json:"content,omitempty"`
+	Role             string     `json:"role,omitempty"`
+	Content          string     `json:"content,omitempty"`
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
 }
 
 // ChatStreamChoice holds one choice delta inside a streaming chunk.
@@ -222,6 +368,108 @@ type ChatStreamChunk struct {
 	Model   string             `json:"model"`
 	Choices []ChatStreamChoice `json:"choices"`
 	Usage   *TokenUsage        `json:"usage,omitempty"`
+}
+
+// EmbeddingRequest models an OpenAI-compatible POST /v1/embeddings payload.
+type EmbeddingRequest struct {
+	Model          string `json:"model"`
+	Input          any    `json:"input"`
+	EncodingFormat string `json:"encoding_format,omitempty"`
+	Dimensions     *int   `json:"dimensions,omitempty"`
+	User           string `json:"user,omitempty"`
+}
+
+// ParseInputInputs extracts string inputs from an EmbeddingRequest regardless of string or []string encoding.
+func (r EmbeddingRequest) ParseInputs() []string {
+	return extractStringSlice(r.Input)
+}
+
+func extractStringSlice(raw any) []string {
+	switch v := raw.(type) {
+	case string:
+		if v == "" {
+			return nil
+		}
+		return []string{v}
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// EmbeddingData represents one embedding vector in an EmbeddingResponse.
+type EmbeddingData struct {
+	Object    string `json:"object"`
+	Index     int    `json:"index"`
+	Embedding any    `json:"embedding"`
+}
+
+// EmbeddingResponse models an OpenAI-compatible POST /v1/embeddings response.
+type EmbeddingResponse struct {
+	Object string          `json:"object"`
+	Data   []EmbeddingData `json:"data"`
+	Model  string          `json:"model"`
+	Usage  *TokenUsage     `json:"usage,omitempty"`
+}
+
+// RerankRequest models a Cohere/BGE-compatible POST /v1/rerank request.
+type RerankRequest struct {
+	Model           string `json:"model"`
+	Query           string `json:"query"`
+	Documents       []any  `json:"documents"`
+	TopN            *int   `json:"top_n,omitempty"`
+	ReturnDocuments *bool  `json:"return_documents,omitempty"`
+}
+
+// RerankResultItem represents a ranked document entry returned by /v1/rerank.
+type RerankResultItem struct {
+	Index          int     `json:"index"`
+	RelevanceScore float64 `json:"relevance_score"`
+	Document       any     `json:"document,omitempty"`
+}
+
+// RerankResponse models a unified POST /v1/rerank response.
+type RerankResponse struct {
+	ID      string             `json:"id,omitempty"`
+	Model   string             `json:"model"`
+	Results []RerankResultItem `json:"results"`
+	Usage   *TokenUsage        `json:"usage,omitempty"`
+}
+
+// ModelPricing stores dynamic per-model billing rates in micro_quota (1 USD = 500,000 micro_quota).
+type ModelPricing struct {
+	ID                 uint64    `json:"id"`
+	Model              string    `json:"model"`
+	ModelType          string    `json:"model_type"` // chat | embedding | rerank
+	InputMicroPer1K    int64     `json:"input_micro_per_1k"`
+	OutputMicroPer1K   int64     `json:"output_micro_per_1k"`
+	CachedInputMicro1K int64     `json:"cached_input_micro_1k"`
+	PerCallMicro       int64     `json:"per_call_micro"`
+	Status             int8      `json:"status"` // 1 enabled, 2 disabled
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// DefaultModelPricings returns standard seed model pricing rows for embedded and initial DB setups.
+func DefaultModelPricings() []ModelPricing {
+	now := time.Now().UTC()
+	return []ModelPricing{
+		{ID: 1, Model: "gpt-4o", ModelType: "chat", InputMicroPer1K: 1250, OutputMicroPer1K: 5000, CachedInputMicro1K: 625, PerCallMicro: 0, Status: 1, UpdatedAt: now},
+		{ID: 2, Model: "gpt-4o-mini", ModelType: "chat", InputMicroPer1K: 75, OutputMicroPer1K: 300, CachedInputMicro1K: 38, PerCallMicro: 0, Status: 1, UpdatedAt: now},
+		{ID: 3, Model: "deepseek-chat", ModelType: "chat", InputMicroPer1K: 135, OutputMicroPer1K: 550, CachedInputMicro1K: 35, PerCallMicro: 0, Status: 1, UpdatedAt: now},
+		{ID: 4, Model: "deepseek-reasoner", ModelType: "chat", InputMicroPer1K: 275, OutputMicroPer1K: 1100, CachedInputMicro1K: 70, PerCallMicro: 0, Status: 1, UpdatedAt: now},
+		{ID: 5, Model: "claude-3-5-sonnet", ModelType: "chat", InputMicroPer1K: 1500, OutputMicroPer1K: 7500, CachedInputMicro1K: 150, PerCallMicro: 0, Status: 1, UpdatedAt: now},
+		{ID: 6, Model: "text-embedding-3-small", ModelType: "embedding", InputMicroPer1K: 10, OutputMicroPer1K: 0, CachedInputMicro1K: 10, PerCallMicro: 0, Status: 1, UpdatedAt: now},
+		{ID: 7, Model: "bge-reranker-v2-m3", ModelType: "rerank", InputMicroPer1K: 25, OutputMicroPer1K: 0, CachedInputMicro1K: 25, PerCallMicro: 0, Status: 1, UpdatedAt: now},
+	}
 }
 
 // UsageLogFilter narrows audit log queries in the control plane.
