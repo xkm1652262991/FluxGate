@@ -1,0 +1,35 @@
+server:
+  host: "127.0.0.1"
+  port: 8080
+  role: "all"
+  mode: "production"
+  read_header_timeout_ms: 10000
+  idle_timeout_sec: 120
+
+mysql:
+  dsn: "root:fluxgate_root@tcp(127.0.0.1:3306)/fluxgate?charset=utf8mb4&parseTime=True&loc=Local"
+  max_open_conns: 100
+  max_idle_conns: 25
+  conn_max_lifetime_sec: 300
+
+redis:
+  addr: "127.0.0.1:6379"
+  db: 0
+  pool_size: 128
+
+kafka:
+  brokers: ["127.0.0.1:9092"]
+  usage_topic: "fluxgate.usage.events"
+  wal_dir: "./data/wal"
+  batch_size: 200
+  flush_interval_ms: 200
+
+security:
+  jwt_secret: "fluxgate-dev-jwt-secret-change-in-production"
+  channel_aes_key_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  admin_username: "admin"
+  admin_password: "fluxgate-admin-dev"
+
+log:
+  level: "info"
+  format: "text"

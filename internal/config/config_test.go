@@ -81,3 +81,34 @@ func TestValidateRejectsInvalidValues(t *testing.T) {
 		t.Fatal("expected error for short AES key")
 	}
 }
+
+func TestLoadEmptyAndDisabledKafkaBrokers(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "nokafka.yaml")
+	yamlContent := `
+server:
+  mode: production
+kafka:
+  brokers: []
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load empty kafka brokers: %v", err)
+	}
+	if len(cfg.Kafka.Brokers) != 0 {
+		t.Fatalf("expected 0 kafka brokers from empty YAML list, got %v", cfg.Kafka.Brokers)
+	}
+
+	t.Setenv("FLUXGATE_KAFKA_BROKERS", "none")
+	cfg2, err := Load("")
+	if err != nil {
+		t.Fatalf("Load with FLUXGATE_KAFKA_BROKERS=none: %v", err)
+	}
+	if len(cfg2.Kafka.Brokers) != 0 {
+		t.Fatalf("expected 0 kafka brokers for none override, got %v", cfg2.Kafka.Brokers)
+	}
+}

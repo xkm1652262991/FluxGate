@@ -17,10 +17,10 @@ import { clearAdminToken, fetchHealth, getAdminToken } from "@/lib/api";
 import type { HealthStatus } from "@/lib/types";
 
 const NAV_ITEMS = [
-  { href: "/dashboard", label: "Observability", sub: "Metrics & Audit", icon: Activity },
-  { href: "/channels", label: "Channels & Breakers", sub: "EWMA · P2C · L1-L3", icon: Network },
-  { href: "/tenants", label: "Tenants & Quota", sub: "Keys · Frozen Ledger", icon: KeyRound },
-  { href: "/playground", label: "SSE Playground", sub: "Live Token Telemetry", icon: TerminalSquare },
+  { href: "/dashboard", label: "可观测大盘", sub: "吞吐指标 · 审计日志", icon: Activity },
+  { href: "/channels", label: "上游渠道与熔断", sub: "EWMA · P2C · 三级熔断", icon: Network },
+  { href: "/tenants", label: "租户与配额账本", sub: "密钥签发 · 预冻对账", icon: KeyRound },
+  { href: "/playground", label: "流式演练场", sub: "SSE 实时遥测", icon: TerminalSquare },
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -66,10 +66,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   if (!ready) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#090d16] text-slate-400">
-        Verifying session...
+        正在验证登录状态...
       </div>
     );
   }
+
+  const modeLabel =
+    health?.mode === "production"
+      ? health.kafka_enabled
+        ? "生产完全体 (MySQL+Redis+Kafka)"
+        : "生产模式 (MySQL+Redis)"
+      : health?.mode === "embedded"
+        ? "内嵌模式"
+        : health?.mode;
 
   return (
     <div className="flex min-h-screen bg-[#090d16] text-slate-100">
@@ -80,7 +89,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
           <div>
             <div className="text-base font-semibold tracking-tight text-white">FluxGate</div>
-            <div className="text-[11px] font-medium text-slate-400">Enterprise LLM Gateway</div>
+            <div className="text-[11px] font-medium text-slate-400">企业级大模型网关</div>
           </div>
         </div>
 
@@ -112,7 +121,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <div className="border-t border-slate-800/80 p-4 space-y-3">
           <div className="rounded-lg border border-slate-800 bg-[#090d16] px-3 py-2.5 text-xs">
             <div className="flex items-center justify-between">
-              <span className="text-slate-400">Gateway Status</span>
+              <span className="text-slate-400">网关状态</span>
               <span className="flex items-center gap-1.5 font-medium">
                 <span
                   className={clsx(
@@ -120,13 +129,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     healthErr ? "bg-rose-400" : health ? "bg-emerald-400" : "bg-amber-400",
                   )}
                 />
-                {healthErr ? "Offline" : health ? "Online" : "Checking"}
+                {healthErr ? "离线" : health ? "在线" : "检测中"}
               </span>
             </div>
             {health && (
-              <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-500">
+              <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-500">
                 <span>{health.version}</span>
-                <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300">{health.mode}</span>
+                <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300">{modeLabel}</span>
               </div>
             )}
           </div>
@@ -137,7 +146,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-800 px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-slate-800/70 hover:text-white"
           >
             <LogOut className="h-3.5 w-3.5" />
-            Sign Out
+            退出登录
           </button>
         </div>
       </aside>

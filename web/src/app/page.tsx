@@ -12,7 +12,7 @@ export default function HomePage() {
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-[#090d16] text-sm text-slate-400">
-      Redirecting to FluxGate Console...
+      正在跳转至 FluxGate 控制台...
     </div>
   );
 }

@@ -47,7 +47,7 @@ export default function DashboardPage() {
       setChannels(chs);
       setError("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load dashboard metrics");
+      setError(err instanceof Error ? err.message : "加载仪表盘指标失败");
     } finally {
       setLoading(false);
     }
@@ -65,11 +65,11 @@ export default function DashboardPage() {
     try {
       const res = await bootstrapDemoTopology();
       setBannerMsg(
-        `Demo topology ready (${res.channelsCreated} channels created, Playground key ${res.rawKey.slice(0, 14)}... saved).`,
+        `演示拓扑已就绪（已创建 ${res.channelsCreated} 条渠道，演练场密钥 ${res.rawKey.slice(0, 14)}... 已保存）。`,
       );
       await loadData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Bootstrap failed");
+      setError(err instanceof Error ? err.message : "初始化演示拓扑失败");
     } finally {
       setBootstrapping(false);
     }
@@ -86,9 +86,9 @@ export default function DashboardPage() {
       <div className="space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-white">Observability Overview</h1>
+            <h1 className="text-2xl font-semibold tracking-tight text-white">可观测性总览</h1>
             <p className="text-sm text-slate-400">
-              Real-time gateway throughput, TTFT tail latency percentiles, and settled audit ledger
+              实时网关请求吞吐、首字延迟 (TTFT) 分位数与已结算审计流水
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -103,7 +103,7 @@ export default function DashboardPage() {
                     : "border-slate-800 bg-[#0f1624] text-slate-400 hover:text-slate-200"
                 }`}
               >
-                {h === 1 ? "Last 1h" : h === 24 ? "Last 24h" : "Last 7d"}
+                {h === 1 ? "近 1 小时" : h === 24 ? "近 24 小时" : "近 7 天"}
               </button>
             ))}
             <button
@@ -112,7 +112,7 @@ export default function DashboardPage() {
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-[#0f1624] px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
             >
               <RefreshCw className="h-3.5 w-3.5" />
-              Refresh
+              刷新
             </button>
           </div>
         </div>
@@ -123,12 +123,11 @@ export default function DashboardPage() {
               <Rocket className="mt-0.5 h-5 w-5 text-indigo-400" />
               <div>
                 <div className="text-sm font-semibold text-indigo-200">
-                  No upstream channels configured yet
+                  暂未配置任何上游渠道
                 </div>
                 <p className="text-xs text-slate-300">
-                  Make sure <code className="rounded bg-slate-900 px-1.5 py-0.5">mock-upstream</code> is listening on{" "}
-                  <code className="rounded bg-slate-900 px-1.5 py-0.5">127.0.0.1:19090</code>, then click Bootstrap to
-                  create primary OpenAI + backup Anthropic failover channels and an API key.
+                  请确认 <code className="rounded bg-slate-900 px-1.5 py-0.5">mock-upstream</code> 已监听在{" "}
+                  <code className="rounded bg-slate-900 px-1.5 py-0.5">127.0.0.1:19090</code>，点击右侧按钮一键初始化主备容灾渠道（OpenAI 主 + Anthropic 备）及测试 API 密钥。
                 </p>
               </div>
             </div>
@@ -139,7 +138,7 @@ export default function DashboardPage() {
               className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
             >
               <Sparkles className="h-4 w-4" />
-              {bootstrapping ? "Bootstrapping..." : "1-Click Bootstrap Demo Topology"}
+              {bootstrapping ? "正在初始化..." : "一键初始化演示拓扑"}
             </button>
           </div>
         )}
@@ -148,7 +147,7 @@ export default function DashboardPage() {
           <div className="flex items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
             <span>{bannerMsg}</span>
             <Link href="/playground" className="font-semibold underline hover:text-white">
-              Open Playground →
+              前往流式演练场 →
             </Link>
           </div>
         )}
@@ -162,31 +161,31 @@ export default function DashboardPage() {
         {/* KPI Cards */}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div className="rounded-xl border border-slate-800/80 bg-[#0f1624] p-4">
-            <div className="text-xs font-medium text-slate-400">Total Requests</div>
+            <div className="text-xs font-medium text-slate-400">总请求数</div>
             <div className="mt-2 flex items-baseline justify-between">
               <div className="text-2xl font-semibold text-white tabular-nums">
                 {formatNumber(overview?.total_requests || 0)}
               </div>
               <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-300 tabular-nums">
-                {successRate}% OK
+                {successRate}% 正常
               </span>
             </div>
             <div className="mt-1 text-xs text-slate-500 tabular-nums">
-              {formatNumber(overview?.success_requests || 0)} succeeded
+              {formatNumber(overview?.success_requests || 0)} 次成功
             </div>
           </div>
 
           <div className="rounded-xl border border-slate-800/80 bg-[#0f1624] p-4">
-            <div className="text-xs font-medium text-slate-400">Total Tokens</div>
+            <div className="text-xs font-medium text-slate-400">总消耗 Token</div>
             <div className="mt-2 text-2xl font-semibold text-white tabular-nums">{formatNumber(totalTokens)}</div>
             <div className="mt-1 text-xs text-slate-500 tabular-nums">
-              Prompt {formatNumber(overview?.total_prompt_tokens || 0)} · Comp{" "}
+              输入 {formatNumber(overview?.total_prompt_tokens || 0)} · 输出{" "}
               {formatNumber(overview?.total_completion_tokens || 0)}
             </div>
           </div>
 
           <div className="rounded-xl border border-slate-800/80 bg-[#0f1624] p-4">
-            <div className="text-xs font-medium text-slate-400">Settled Spend</div>
+            <div className="text-xs font-medium text-slate-400">已结算消耗金额</div>
             <div className="mt-2 text-2xl font-semibold text-white tabular-nums">
               {formatUSD(overview?.total_cost_quota || 0)}
             </div>
@@ -196,12 +195,12 @@ export default function DashboardPage() {
           </div>
 
           <div className="rounded-xl border border-slate-800/80 bg-[#0f1624] p-4">
-            <div className="text-xs font-medium text-slate-400">TTFT Latency (P50 / P95 / P99)</div>
+            <div className="text-xs font-medium text-slate-400">首字延迟 TTFT (P50 / P95 / P99)</div>
             <div className="mt-2 text-2xl font-semibold text-white tabular-nums">
               {overview ? `${overview.p50_ttft_ms} / ${overview.p95_ttft_ms} / ${overview.p99_ttft_ms} ms` : "0 ms"}
             </div>
             <div className="mt-1 text-xs text-slate-500 tabular-nums">
-              Mean {(overview?.avg_ttft_ms || 0).toFixed(1)} ms
+              均值 {(overview?.avg_ttft_ms || 0).toFixed(1)} ms
             </div>
           </div>
         </div>
@@ -210,8 +209,8 @@ export default function DashboardPage() {
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="rounded-xl border border-slate-800/80 bg-[#0f1624] p-4">
             <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-slate-200">Request & Token Throughput</h2>
-              <span className="text-xs text-slate-500">Time-series buckets</span>
+              <h2 className="text-sm font-semibold text-slate-200">请求量与 Token 吞吐趋势</h2>
+              <span className="text-xs text-slate-500">分桶时间序列</span>
             </div>
             <div className="h-64 w-full">
               {overview && overview.timeseries.length > 0 ? (
@@ -239,7 +238,7 @@ export default function DashboardPage() {
                       yAxisId="left"
                       type="monotone"
                       dataKey="requests"
-                      name="Requests"
+                      name="请求数"
                       stroke="#818cf8"
                       fill="url(#reqGrad)"
                       strokeWidth={2}
@@ -248,7 +247,7 @@ export default function DashboardPage() {
                       yAxisId="right"
                       type="monotone"
                       dataKey="tokens"
-                      name="Tokens"
+                      name="Token 数"
                       stroke="#34d399"
                       fillOpacity={0}
                       strokeWidth={2}
@@ -257,7 +256,7 @@ export default function DashboardPage() {
                 </ResponsiveContainer>
               ) : (
                 <div className="flex h-full items-center justify-center text-xs text-slate-500">
-                  Send requests in the Playground to populate throughput charts.
+                  请在流式演练场发送请求以生成实时吞吐图表。
                 </div>
               )}
             </div>
@@ -265,8 +264,8 @@ export default function DashboardPage() {
 
           <div className="rounded-xl border border-slate-800/80 bg-[#0f1624] p-4">
             <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-slate-200">TTFT Latency Trend & Channel Split</h2>
-              <span className="text-xs text-slate-500">Avg vs P95 (ms)</span>
+              <h2 className="text-sm font-semibold text-slate-200">TTFT 首字延迟趋势与渠道分流占比</h2>
+              <span className="text-xs text-slate-500">均值 vs P95 (ms)</span>
             </div>
             <div className="h-52 w-full">
               {overview && overview.timeseries.length > 0 ? (
@@ -283,13 +282,13 @@ export default function DashboardPage() {
                         fontSize: "12px",
                       }}
                     />
-                    <Bar dataKey="avg_ttft_ms" name="Avg TTFT (ms)" fill="#38bdf8" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="avg_ttft_ms" name="平均 TTFT (ms)" fill="#38bdf8" radius={[4, 4, 0, 0]} />
                     <Bar dataKey="p95_ttft_ms" name="P95 TTFT (ms)" fill="#f59e0b" radius={[4, 4, 0, 0]} />
                   </BarChart>
                 </ResponsiveContainer>
               ) : (
                 <div className="flex h-full items-center justify-center text-xs text-slate-500">
-                  No TTFT samples yet.
+                  暂无首字延迟采样数据。
                 </div>
               )}
             </div>
@@ -300,7 +299,7 @@ export default function DashboardPage() {
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-1 text-xs text-slate-300 tabular-nums"
                 >
                   <Zap className="h-3 w-3 text-indigo-400" />
-                  Ch #{ch.channel_id} ({ch.provider_type}): {ch.requests} req · {formatNumber(ch.tokens)} tok
+                  渠道 #{ch.channel_id} ({ch.provider_type}): {ch.requests} 次 · {formatNumber(ch.tokens)} tok
                 </div>
               ))}
             </div>
@@ -310,29 +309,29 @@ export default function DashboardPage() {
         {/* Recent Usage Audit Logs */}
         <div className="rounded-xl border border-slate-800/80 bg-[#0f1624]">
           <div className="flex items-center justify-between border-b border-slate-800/80 px-4 py-3">
-            <h2 className="text-sm font-semibold text-slate-200">Recent Audit Logs</h2>
-            <span className="text-xs text-slate-500">Latest 20 settled events</span>
+            <h2 className="text-sm font-semibold text-slate-200">最近请求审计日志</h2>
+            <span className="text-xs text-slate-500">最新 20 条已结算流水</span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-slate-800/80 text-slate-400">
                 <tr>
-                  <th className="px-4 py-2.5 font-medium">Time</th>
-                  <th className="px-4 py-2.5 font-medium">Request ID</th>
-                  <th className="px-4 py-2.5 font-medium">Channel</th>
-                  <th className="px-4 py-2.5 font-medium">Model</th>
-                  <th className="px-4 py-2.5 font-medium">Tokens (P/C)</th>
-                  <th className="px-4 py-2.5 font-medium">TTFT / Total</th>
-                  <th className="px-4 py-2.5 font-medium">Retries</th>
-                  <th className="px-4 py-2.5 font-medium">Status</th>
-                  <th className="px-4 py-2.5 text-right font-medium">Cost</th>
+                  <th className="px-4 py-2.5 font-medium">时间</th>
+                  <th className="px-4 py-2.5 font-medium">请求 ID</th>
+                  <th className="px-4 py-2.5 font-medium">命中渠道</th>
+                  <th className="px-4 py-2.5 font-medium">请求模型</th>
+                  <th className="px-4 py-2.5 font-medium">Token (输入/输出)</th>
+                  <th className="px-4 py-2.5 font-medium">TTFT / 总耗时</th>
+                  <th className="px-4 py-2.5 font-medium">故障转移</th>
+                  <th className="px-4 py-2.5 font-medium">状态</th>
+                  <th className="px-4 py-2.5 text-right font-medium">结算额度</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60 tabular-nums">
                 {logs.length === 0 ? (
                   <tr>
                     <td colSpan={9} className="px-4 py-8 text-center text-slate-500">
-                      No requests recorded yet.
+                      暂无请求审计记录。
                     </td>
                   </tr>
                 ) : (
@@ -355,7 +354,7 @@ export default function DashboardPage() {
                       <td className="px-4 py-2.5">
                         {row.retry_count > 0 ? (
                           <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300">
-                            {row.retry_count} failover
+                            {row.retry_count} 次重试切换
                           </span>
                         ) : (
                           <span className="text-slate-500">0</span>

@@ -175,15 +175,20 @@ func (c *Config) applyEnvOverrides() error {
 		c.Redis.Addr = v
 	}
 	if v := strings.TrimSpace(os.Getenv("FLUXGATE_KAFKA_BROKERS")); v != "" {
-		parts := strings.Split(v, ",")
-		brokers := make([]string, 0, len(parts))
-		for _, p := range parts {
-			if trimmed := strings.TrimSpace(p); trimmed != "" {
-				brokers = append(brokers, trimmed)
+		switch strings.ToLower(v) {
+		case "none", "disabled", "off":
+			c.Kafka.Brokers = nil
+		default:
+			parts := strings.Split(v, ",")
+			brokers := make([]string, 0, len(parts))
+			for _, p := range parts {
+				if trimmed := strings.TrimSpace(p); trimmed != "" {
+					brokers = append(brokers, trimmed)
+				}
 			}
-		}
-		if len(brokers) > 0 {
-			c.Kafka.Brokers = brokers
+			if len(brokers) > 0 {
+				c.Kafka.Brokers = brokers
+			}
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("FLUXGATE_JWT_SECRET")); v != "" {

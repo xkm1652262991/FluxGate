@@ -20,7 +20,7 @@ export default function LoginPage() {
       await loginAdmin(username, password);
       router.replace("/dashboard");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Login failed");
+      setError(err instanceof Error ? err.message : "登录失败");
     } finally {
       setLoading(false);
     }
@@ -34,14 +34,14 @@ export default function LoginPage() {
             <Cpu className="h-6 w-6" />
           </div>
           <div>
-            <h1 className="text-xl font-semibold text-white">FluxGate Control Plane</h1>
-            <p className="text-xs text-slate-400">Sign in to manage tenants, keys, and circuit breakers</p>
+            <h1 className="text-xl font-semibold text-white">FluxGate 控制平面</h1>
+            <p className="text-xs text-slate-400">登录以管理企业租户、API 密钥与上游三级熔断策略</p>
           </div>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-300">Username</label>
+            <label className="mb-1.5 block text-xs font-medium text-slate-300">管理员账号</label>
             <div className="relative">
               <User className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
               <input
@@ -55,7 +55,7 @@ export default function LoginPage() {
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-300">Password</label>
+            <label className="mb-1.5 block text-xs font-medium text-slate-300">登录密码</label>
             <div className="relative">
               <Lock className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
               <input
@@ -79,12 +79,12 @@ export default function LoginPage() {
             disabled={loading}
             className="w-full rounded-lg bg-indigo-600 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
           >
-            {loading ? "Signing in..." : "Sign In"}
+            {loading ? "正在登录..." : "登 录"}
           </button>
         </form>
 
         <div className="mt-5 rounded-lg border border-slate-800 bg-[#090d16]/70 px-3.5 py-2.5 text-xs text-slate-400">
-          Default embedded dev credentials: <code className="text-slate-200">admin</code> /{" "}
+          默认管理员账号：<code className="text-slate-200">admin</code> /{" "}
           <code className="text-slate-200">fluxgate-admin-dev</code>
         </div>
       </div>
