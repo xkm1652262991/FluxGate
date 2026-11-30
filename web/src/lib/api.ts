@@ -129,6 +129,8 @@ export async function createTenant(payload: {
   rpm_limit: number;
   tpm_limit: number;
   max_inflight: number;
+  budget_period?: string;
+  budget_limit_quota?: number;
 }): Promise<Tenant> {
   return adminFetch<Tenant>("/api/admin/tenants", {
     method: "POST",
@@ -138,7 +140,12 @@ export async function createTenant(payload: {
 
 export async function updateTenant(
   id: number,
-  payload: Partial<Pick<Tenant, "name" | "tier_group" | "status" | "rpm_limit" | "tpm_limit" | "max_inflight">>,
+  payload: Partial<
+    Pick<
+      Tenant,
+      "name" | "tier_group" | "status" | "rpm_limit" | "tpm_limit" | "max_inflight" | "budget_period" | "budget_limit_quota"
+    >
+  >,
 ): Promise<Tenant> {
   return adminFetch<Tenant>(`/api/admin/tenants/${id}`, {
     method: "PATCH",
@@ -167,6 +174,8 @@ export async function createAPIKey(payload: {
   rpm_limit?: number;
   tpm_limit?: number;
   max_inflight?: number;
+  budget_period?: string;
+  budget_limit_quota?: number;
 }): Promise<CreateAPIKeyResponse> {
   return adminFetch<CreateAPIKeyResponse>("/api/admin/api-keys", {
     method: "POST",
@@ -176,7 +185,12 @@ export async function createAPIKey(payload: {
 
 export async function updateAPIKey(
   id: number,
-  payload: Partial<Pick<APIKey, "name" | "status" | "quota_limit" | "rpm_limit" | "tpm_limit" | "max_inflight">>,
+  payload: Partial<
+    Pick<
+      APIKey,
+      "name" | "status" | "quota_limit" | "rpm_limit" | "tpm_limit" | "max_inflight" | "budget_period" | "budget_limit_quota"
+    >
+  >,
 ): Promise<APIKey> {
   return adminFetch<APIKey>(`/api/admin/api-keys/${id}`, {
     method: "PATCH",

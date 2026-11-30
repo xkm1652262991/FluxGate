@@ -41,6 +41,13 @@ func DefaultRouterConfig() RouterConfig {
 	}
 }
 
+type breakerTransition struct {
+	Changed     bool
+	State       string // closed | cooling_429 | open | hard_tripped
+	Reason      string
+	UntilUnixMs int64
+}
+
 type windowBucket struct {
 	bucketIdx int64
 	total     int
@@ -144,7 +151,7 @@ func (s *channelState) advanceTimersLocked(now time.Time) {
 	}
 }
 
-func (s *channelState) reportSuccess(now time.Time, ttftMs, tpotMs float64) {
+func (s *channelState) reportSuccess(now time.Time, ttftMs, tpotMs float64) breakerTransition {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -170,7 +177,12 @@ func (s *channelState) reportSuccess(now time.Time, ttftMs, tpotMs float64) {
 			s.breakerState = "open"
 			s.openUntil = now.Add(s.cfg.OpenDuration)
 			s.tripReason = fmt.Sprintf("L3 probe slow TTFT (%.0fms)", ttftMs)
-			return
+			return breakerTransition{
+				Changed:     true,
+				State:       "open",
+				Reason:      s.tripReason,
+				UntilUnixMs: s.openUntil.UnixMilli(),
+			}
 		}
 		s.halfOpenSucceeded++
 		if s.halfOpenSucceeded >= s.cfg.HalfOpenMaxProbes {
@@ -180,33 +192,47 @@ func (s *channelState) reportSuccess(now time.Time, ttftMs, tpotMs float64) {
 			s.halfOpenSucceeded = 0
 			s.tripReason = ""
 			s.resetBucketsLocked()
+			return breakerTransition{Changed: true, State: "closed"}
 		}
-		return
+		return breakerTransition{}
 	}
 
 	if s.breakerState == "hard_tripped" {
-		return
+		return breakerTransition{}
 	}
 
 	s.consecutive429 = 0
 	s.recordSampleLocked(now, isSlow)
 	if isSlow {
-		s.maybeTripL3Locked(now, fmt.Sprintf("L3 slow TTFT (%.0fms)", ttftMs))
+		if s.maybeTripL3Locked(now, fmt.Sprintf("L3 slow TTFT (%.0fms)", ttftMs)) {
+			return breakerTransition{
+				Changed:     true,
+				State:       "open",
+				Reason:      s.tripReason,
+				UntilUnixMs: s.openUntil.UnixMilli(),
+			}
+		}
 	}
+	return breakerTransition{}
 }
 
-func (s *channelState) reportFailure(now time.Time, statusCode, retryAfterSec int, slowTTFT bool) {
+func (s *channelState) reportFailure(now time.Time, statusCode, retryAfterSec int, slowTTFT bool) breakerTransition {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	// L1: Immediate hard trip on invalid/exhausted credentials.
 	if statusCode == 401 || statusCode == 402 {
+		wasHard := s.breakerState == "hard_tripped"
 		s.breakerState = "hard_tripped"
 		s.tripReason = fmt.Sprintf("L1 hard trip: HTTP %d", statusCode)
-		return
+		return breakerTransition{
+			Changed: !wasHard,
+			State:   "hard_tripped",
+			Reason:  s.tripReason,
+		}
 	}
 	if s.breakerState == "hard_tripped" {
-		return
+		return breakerTransition{}
 	}
 
 	// L2: Rate-limit 429 cooldown isolation (does not pollute L3 5xx buckets).
@@ -229,7 +255,12 @@ func (s *channelState) reportFailure(now time.Time, statusCode, retryAfterSec in
 		s.breakerState = "cooling_429"
 		s.cooldownUntil = now.Add(cooldown)
 		s.tripReason = fmt.Sprintf("L2 429 cooldown (%ds)", int(cooldown.Seconds()))
-		return
+		return breakerTransition{
+			Changed:     true,
+			State:       "cooling_429",
+			Reason:      s.tripReason,
+			UntilUnixMs: s.cooldownUntil.UnixMilli(),
+		}
 	}
 
 	// L3: 5xx / network errors / slow TTFT.
@@ -238,10 +269,75 @@ func (s *channelState) reportFailure(now time.Time, statusCode, retryAfterSec in
 			s.breakerState = "open"
 			s.openUntil = now.Add(s.cfg.OpenDuration)
 			s.tripReason = fmt.Sprintf("L3 probe failed: HTTP %d", statusCode)
-			return
+			return breakerTransition{
+				Changed:     true,
+				State:       "open",
+				Reason:      s.tripReason,
+				UntilUnixMs: s.openUntil.UnixMilli(),
+			}
 		}
 		s.recordSampleLocked(now, true)
-		s.maybeTripL3Locked(now, fmt.Sprintf("L3 HTTP %d threshold exceeded", statusCode))
+		if s.maybeTripL3Locked(now, fmt.Sprintf("L3 HTTP %d threshold exceeded", statusCode)) {
+			return breakerTransition{
+				Changed:     true,
+				State:       "open",
+				Reason:      s.tripReason,
+				UntilUnixMs: s.openUntil.UnixMilli(),
+			}
+		}
+	}
+	return breakerTransition{}
+}
+
+func (s *channelState) applyRemoteSync(now time.Time, state, reason string, untilUnixMs int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.breakerState == "hard_tripped" && state != "closed" {
+		return
+	}
+	nowMs := now.UnixMilli()
+	switch state {
+	case "closed":
+		s.breakerState = "closed"
+		s.tripReason = ""
+		s.cooldownUntil = time.Time{}
+		s.consecutive429 = 0
+		s.openUntil = time.Time{}
+		s.halfOpenAdmitted = 0
+		s.halfOpenSucceeded = 0
+		s.resetBucketsLocked()
+	case "open":
+		if untilUnixMs <= nowMs {
+			return
+		}
+		s.breakerState = "open"
+		s.openUntil = time.UnixMilli(untilUnixMs)
+		s.halfOpenAdmitted = 0
+		s.halfOpenSucceeded = 0
+		if reason != "" {
+			s.tripReason = reason
+		} else if s.tripReason == "" {
+			s.tripReason = "L3 cluster open"
+		}
+	case "cooling_429":
+		if untilUnixMs <= nowMs {
+			return
+		}
+		s.breakerState = "cooling_429"
+		s.cooldownUntil = time.UnixMilli(untilUnixMs)
+		if reason != "" {
+			s.tripReason = reason
+		} else if s.tripReason == "" {
+			s.tripReason = "L2 cluster 429 cooldown"
+		}
+	case "hard_tripped":
+		s.breakerState = "hard_tripped"
+		if reason != "" {
+			s.tripReason = reason
+		} else if s.tripReason == "" {
+			s.tripReason = "L1 cluster hard trip"
+		}
 	}
 }
 
@@ -295,13 +391,18 @@ func (s *channelState) windowCountsLocked(now time.Time) (total, bad int) {
 	return total, bad
 }
 
-func (s *channelState) maybeTripL3Locked(now time.Time, reason string) {
+func (s *channelState) maybeTripL3Locked(now time.Time, reason string) bool {
+	if s.breakerState == "open" {
+		return false
+	}
 	total, bad := s.windowCountsLocked(now)
 	if total >= s.cfg.MinSamples && float64(bad)/float64(total) >= s.cfg.FailureRatioThreshold {
 		s.breakerState = "open"
 		s.openUntil = now.Add(s.cfg.OpenDuration)
 		s.tripReason = fmt.Sprintf("%s (%d/%d)", reason, bad, total)
+		return true
 	}
+	return false
 }
 
 func (s *channelState) resetBucketsLocked() {

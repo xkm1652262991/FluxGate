@@ -18,10 +18,17 @@ export interface Tenant {
   rpm_limit: number;
   tpm_limit: number;
   max_inflight: number;
+  budget_period: "none" | "daily" | "monthly" | string;
+  budget_limit_quota: number;
+  budget_used_quota: number;
+  budget_period_key?: string;
   created_at: string;
   updated_at: string;
   runtime_available?: number;
   runtime_frozen?: number;
+  runtime_budget_used?: number;
+  runtime_budget_frozen?: number;
+  budget_reset_at?: string | null;
 }
 
 export interface APIKey {
@@ -36,9 +43,16 @@ export interface APIKey {
   rpm_limit: number;
   tpm_limit: number;
   max_inflight: number;
+  budget_period: "none" | "daily" | "monthly" | string;
+  budget_limit_quota: number;
+  budget_used_quota: number;
+  budget_period_key?: string;
   expires_at?: string | null;
   created_at: string;
   updated_at: string;
+  runtime_budget_used?: number;
+  runtime_budget_frozen?: number;
+  budget_reset_at?: string | null;
 }
 
 export interface CreateAPIKeyResponse {
@@ -78,6 +92,7 @@ export interface ChannelRuntimeStat {
   window_requests: number;
   window_failures: number;
   trip_reason?: string;
+  cluster_synced?: boolean;
 }
 
 export interface UsageLog {

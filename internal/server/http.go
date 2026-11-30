@@ -187,6 +187,10 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 	app.Reconciler.Start(ctx, 15*time.Second)
 
 	app.Balancer = balancer.NewRouter(app.Cache)
+	if err := app.Balancer.EnableClusterSync(ctx, app.Redis, log); err != nil {
+		_ = app.Close()
+		return nil, err
+	}
 	app.Relay = proxy.NewRelayHandler(app.Cache, app.Balancer, app.Adaptors, app.ChannelRepo, app.Sink, aesKey, log)
 	app.Relay.SetRateLimiter(app.RateLimiter)
 	app.Relay.SetQuotaManager(app.QuotaMgr)

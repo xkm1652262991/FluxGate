@@ -67,17 +67,19 @@ func NewStore() *Store {
 	}
 
 	s.tenants[1] = &domain.Tenant{
-		ID:          1,
-		Name:        "Default Workspace",
-		TierGroup:   "default",
-		Status:      domain.TenantStatusEnabled,
-		TotalQuota:  100 * domain.MicroQuotaPerUSD,
-		UsedQuota:   0,
-		RPMLimit:    600,
-		TPMLimit:    500000,
-		MaxInflight: 50,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		ID:               1,
+		Name:             "Default Workspace",
+		TierGroup:        "default",
+		Status:           domain.TenantStatusEnabled,
+		TotalQuota:       100 * domain.MicroQuotaPerUSD,
+		UsedQuota:        0,
+		RPMLimit:         600,
+		TPMLimit:         500000,
+		MaxInflight:      50,
+		BudgetPeriod:     domain.BudgetPeriodNone,
+		BudgetLimitQuota: 0,
+		CreatedAt:        now,
+		UpdatedAt:        now,
 	}
 	const seedReqID = "00000000-0000-7000-8000-000000000001"
 	s.ledger = append(s.ledger, domain.QuotaLedgerEntry{
@@ -185,6 +187,18 @@ func (s *Store) Create(_ context.Context, t *domain.Tenant) error {
 	if cp.MaxInflight <= 0 {
 		cp.MaxInflight = 50
 	}
+	if p := domain.NormalizeBudgetPeriod(cp.BudgetPeriod); p != "" {
+		cp.BudgetPeriod = p
+	} else {
+		cp.BudgetPeriod = domain.BudgetPeriodNone
+	}
+	if cp.BudgetLimitQuota < 0 {
+		cp.BudgetLimitQuota = 0
+	}
+	if cp.BudgetPeriod == domain.BudgetPeriodNone {
+		cp.BudgetUsedQuota = 0
+		cp.BudgetPeriodKey = ""
+	}
 	cp.CreatedAt = now
 	cp.UpdatedAt = now
 	s.tenants[cp.ID] = cp
@@ -230,6 +244,16 @@ func (s *Store) Update(_ context.Context, t *domain.Tenant) error {
 	}
 	if t.MaxInflight > 0 {
 		cur.MaxInflight = t.MaxInflight
+	}
+	if p := domain.NormalizeBudgetPeriod(t.BudgetPeriod); t.BudgetPeriod != "" && p != "" {
+		if cur.BudgetPeriod != p {
+			cur.BudgetPeriod = p
+			cur.BudgetUsedQuota = 0
+			cur.BudgetPeriodKey = ""
+		}
+	}
+	if t.BudgetLimitQuota >= 0 {
+		cur.BudgetLimitQuota = t.BudgetLimitQuota
 	}
 	cur.UpdatedAt = time.Now().UTC()
 	*t = *cloneTenant(cur)
@@ -374,6 +398,18 @@ func (v apiKeyRepoView) Create(_ context.Context, k *domain.APIKey) error {
 	if cp.MaxInflight <= 0 {
 		cp.MaxInflight = 20
 	}
+	if p := domain.NormalizeBudgetPeriod(cp.BudgetPeriod); p != "" {
+		cp.BudgetPeriod = p
+	} else {
+		cp.BudgetPeriod = domain.BudgetPeriodNone
+	}
+	if cp.BudgetLimitQuota < 0 {
+		cp.BudgetLimitQuota = 0
+	}
+	if cp.BudgetPeriod == domain.BudgetPeriodNone {
+		cp.BudgetUsedQuota = 0
+		cp.BudgetPeriodKey = ""
+	}
 	cp.CreatedAt = now
 	cp.UpdatedAt = now
 	v.s.apiKeys[cp.ID] = cp
@@ -409,6 +445,16 @@ func (v apiKeyRepoView) Update(_ context.Context, k *domain.APIKey) error {
 	}
 	if k.MaxInflight > 0 {
 		cur.MaxInflight = k.MaxInflight
+	}
+	if p := domain.NormalizeBudgetPeriod(k.BudgetPeriod); k.BudgetPeriod != "" && p != "" {
+		if cur.BudgetPeriod != p {
+			cur.BudgetPeriod = p
+			cur.BudgetUsedQuota = 0
+			cur.BudgetPeriodKey = ""
+		}
+	}
+	if k.BudgetLimitQuota >= 0 {
+		cur.BudgetLimitQuota = k.BudgetLimitQuota
 	}
 	if k.ExpiresAt != nil {
 		exp := *k.ExpiresAt
@@ -680,10 +726,26 @@ func (v ledgerRepoView) BatchPersistUsage(_ context.Context, events []domain.Usa
 
 				if t, ok := v.s.tenants[ev.TenantID]; ok {
 					t.UsedQuota += ev.CostQuota
+					if win := domain.BudgetWindowKey(t.BudgetPeriod, createdAt); win != "" {
+						if t.BudgetPeriodKey != win {
+							t.BudgetPeriodKey = win
+							t.BudgetUsedQuota = ev.CostQuota
+						} else {
+							t.BudgetUsedQuota += ev.CostQuota
+						}
+					}
 					t.UpdatedAt = createdAt
 				}
 				if k, ok := v.s.apiKeys[ev.APIKeyID]; ok {
 					k.UsedQuota += ev.CostQuota
+					if win := domain.BudgetWindowKey(k.BudgetPeriod, createdAt); win != "" {
+						if k.BudgetPeriodKey != win {
+							k.BudgetPeriodKey = win
+							k.BudgetUsedQuota = ev.CostQuota
+						} else {
+							k.BudgetUsedQuota += ev.CostQuota
+						}
+					}
 					k.UpdatedAt = createdAt
 				}
 			}

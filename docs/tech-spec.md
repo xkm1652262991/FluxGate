@@ -1,8 +1,8 @@
-# FluxGate 技术架构与工程契约说明书 (Tech Spec v1.0)
+# FluxGate 技术架构与工程契约说明书 (Tech Spec v2.0)
 
-> **项目定位**：面向企业级高并发场景的多租户大模型 API 网关与全栈可观测平台  
-> **核心技术栈**：Go 1.23+ · Gin / `net/http` · MySQL 8.0 · Redis 7 (Lua) · Kafka (KRaft) · Next.js 15 (TypeScript + Tailwind + Shadcn/UI)  
-> **演进背景**：针对开源网关 `One-API` 在高并发流式场景下的 **TOCTOU 竞态超刷、网关崩溃吞钱死账、野生协程写日志打爆连接池、静态权重路由缺乏慢节点感知** 等核心痛点，进行架构级重塑（抽骨留肉、独立自研）。
+> **项目定位**：面向企业级内部 AI 流量底座的高并发多租户大模型 API 网关与全栈可观测平台（系统管理员即企业 Token/预算治理负责人，聚焦 ToB Infra，剔除 ToC 个人卡密充值商城）  
+> **核心技术栈**：Go 1.23+ · `net/http` · MySQL 8.0 · Redis 8 (Lua + Pub/Sub) · Kafka 3.8 (KRaft) · Next.js 15 (TypeScript + Tailwind + Recharts)  
+> **演进背景**：针对开源网关 `One-API` 在高并发流式场景下的 **TOCTOU 竞态超刷、网关崩溃吞钱死账、野生协程写日志打爆连接池、静态权重路由缺乏慢节点感知** 等核心痛点，进行架构级重塑（抽骨留肉、独立自研），并吸收 `One-API` 刚需多协议与 `LiteLLM` 企业治理设计完成多轮迭代。
 
 ---
 
@@ -338,3 +338,36 @@ $$\text{Cost}(c) = \frac{\left(\text{EWMA\_TTFT}_c + 20 \times \text{EWMA\_TPOT}
 3. **实验 C：`kill -9` 进程强杀账本自愈实验**
    - 条件：在 `100` 条长流式请求传输中途，直接 `kill -9` 强杀网关主进程，随后重启服务等待 Reconciler 扫描周期。
    - 验收红线：所有未完成孤儿预占单 100% 自动回滚或按实结清，**`frozen` 归零无泄漏，Redis 与 MySQL `quota_ledger` 账本误差 = 0**。
+
+---
+
+## 10. 阶段 6A 演进：One-API 刚需全协议、动态计费热更新与 SQL 聚合优化
+
+基于对 `One-API`（本地参考库 `one-api-ref`）的源码级协议对齐与基准对比，阶段 6A 落地了以下关键升级：
+
+1. **完整 Chat 协议与双向工具链翻译（[entities.go](file:///d:/antigravity-data/learn/FluxGate/internal/domain/entities.go)、[openai.go](file:///d:/antigravity-data/learn/FluxGate/internal/adaptor/openai.go)、[anthropic.go](file:///d:/antigravity-data/learn/FluxGate/internal/adaptor/anthropic.go)）**
+   - **`ChatMessage` 多态内容编解码**：自定义 `MarshalJSON` / `UnmarshalJSON`，同时无损兼容纯文本 `string`、`null`（assistant 发起工具调用）与多模态 `[]ContentPart`（`text` + `image_url` HTTP URL / `data:image/...;base64,...`）。
+   - **`tools / tool_choice / tool_calls` 全双向转换**：支持 OpenAI `tools` ↔ Anthropic `tools (input_schema)`，模型回复 `tool_calls` ↔ Anthropic `tool_use` 分片与流式拼接，以及连续 `role: "tool"` 消息自动合并为合法的 Anthropic `user` 回合 `tool_result` 块。
+   - **深度思考流与缓存折算字段**：原生透传 `reasoning_content`（兼容 DeepSeek-R1）及 Anthropic `thinking_delta` 互转；识别 `usage.prompt_tokens_details.cached_tokens` 命中提示词缓存的优惠输入扣费。
+2. **企业 RAG 刚需双接口（[embeddings_rerank.go](file:///d:/antigravity-data/learn/FluxGate/internal/proxy/embeddings_rerank.go)）**
+   - 新增 **`POST /v1/embeddings`**（支持单条与批量文本数组输入）与 **`POST /v1/rerank`**（兼容 Cohere / BGE 重排序格式）。
+   - 共享统一高并发数据面管线：`API Key 鉴权 → Redis Lua 三维限流 → 两阶段 Reserve 冻结 → P2C+EWMA 选路/跨渠道故障转移 → Settle 实扣 → Kafka/WAL 异步审计`。
+3. **动态模型计费目录与热更新（[002_stage6a_model_pricings.sql](file:///d:/antigravity-data/learn/FluxGate/migrations/002_stage6a_model_pricings.sql)、[pricing.go](file:///d:/antigravity-data/learn/FluxGate/internal/proxy/pricing.go)）**
+   - 新增 `model_pricings` 数据表（`input_micro_per_1k`、`output_micro_per_1k`、`cached_input_micro_1k`、`per_call_micro`），通过 `GET | POST | DELETE /api/admin/pricings` 与 L1 内存原子快照 + Redis Pub/Sub（`kind="pricings"`）实现全集群毫秒级热改价。
+   - 升级预扣分Token估算器 `EstimatePromptTokens`：结合 CJK 中文字符密度（`0.75 tok/rune`）、ASCII 比例、ChatML 角色分隔符、Vision 图片 `low/high` Tile 与 Tool Schema JSON 长度进行准确预估。
+4. **可观测查询 SQL 聚合重构（[store.go](file:///d:/antigravity-data/learn/FluxGate/internal/repo/mysql/store.go)）**
+   - 为 `usage_logs` 增加 `(created_at)` 索引 `idx_created_at`，将 `AggregateOverview` 重构为 3 条 MySQL 服务端聚合查询（总览 `COUNT/SUM/AVG`、时间桶 `GROUP BY FLOOR(UNIX_TIMESTAMP/bucketSec)`、渠道占比 `GROUP BY channel_id, provider_type`）加最近 `LIMIT 5000` 样本计算 P50/P95/P99 TTFT，消除全表扫描导致的 OOM 风险。
+5. **生产本地化配置与全中文控制台（[local-mysql-redis.yaml](file:///d:/antigravity-data/learn/FluxGate/configs/local-mysql-redis.yaml)、`web/`）**
+   - 完成全站控制台 `zh-CN` 中文化，`/channels` 新增 **「模型计费目录」** 管理面板，`/playground` 升级为支持 Chat / `deepseek-reasoner` 深度思考 / Function Calling / Embeddings / Rerank 的多协议调试台。
+
+---
+
+## 11. 阶段 7 演进蓝图（ToB 企业级高可用、可观测与多模态对齐）
+
+围绕“企业内部统一 AI 基础设施网关”定位，阶段 7 拆分为三个递进子阶段执行（设计详情见 [stage7-dev-guide.md](file:///d:/antigravity-data/learn/FluxGate/docs/stage7-dev-guide.md)，待办边界见 [roadmap-todo.md](file:///d:/antigravity-data/learn/FluxGate/docs/roadmap-todo.md)）：
+
+| 子阶段 | 主题 | 核心交付 |
+| :--- | :--- | :--- |
+| **Stage 7A** | **集群级熔断协同 & 周期预算自动重置** | 1. 基于 Redis + Pub/Sub 的 `Open / Cooling 429 / HardTripped / Reset` 跨实例实时状态同步与冷启动水合；<br>2. 租户与 API Key 维度的 `daily` / `monthly` 周期预算及基于 Lua 惰性窗口翻篇（Lazy Rollover）的零点/月初自动清零。 |
+| **Stage 7B** | **全链路排障追踪 + Prometheus 指标 + 主动告警** | 1. 请求失败/慢调用排障轨迹快照与控制台 **`/logs`** 排障回放抽屉；<br>2. 原生 **`GET /metrics`** Prometheus 暴露；<br>3. 告警规则引擎 + 冷却防风暴 + 飞书/钉钉/企业微信/Webhook 通知中心 **`/alerts`**。 |
+| **Stage 7C** | **多方言原生入口 + 生图与语音多模态端点** | 1. **`POST /v1/messages`** Anthropic 原生入口（`x-api-key` 支持、Claude Code CLI 直连、双向 SSE 状态机反向互转）；<br>2. **`POST /v1/images/generations`**（文生图按张/分辨率定价）、**`POST /v1/audio/speech`**（TTS 按字符计费与二进制音频流透传）、**`POST /v1/audio/transcriptions`**（STT 有界 Multipart 音频解析）。 |

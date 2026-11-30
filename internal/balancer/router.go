@@ -4,13 +4,34 @@ package balancer
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"sort"
 	"sync"
+	"time"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/xukunming/fluxgate/internal/cache"
 	"github.com/xukunming/fluxgate/internal/domain"
+	"github.com/xukunming/fluxgate/internal/pkg/idgen"
 )
+
+const (
+	breakerSyncChannel = "fg:pubsub:breaker"
+	breakerKeyPrefix   = "fg:breaker:ch:"
+)
+
+type breakerSyncPayload struct {
+	NodeID      string `json:"node_id"`
+	ChannelID   uint64 `json:"channel_id"`
+	State       string `json:"state"`
+	Reason      string `json:"reason,omitempty"`
+	UntilUnixMs int64  `json:"until_unix_ms,omitempty"`
+	UpdatedAtMs int64  `json:"updated_at_ms"`
+}
 
 // ChannelRuntimeStat exposes live per-channel EWMA latency, concurrency, and breaker state.
 type ChannelRuntimeStat struct {
@@ -29,12 +50,17 @@ type ChannelRuntimeStat struct {
 	WindowRequests      int     `json:"window_requests"`
 	WindowFailures      int     `json:"window_failures"`
 	TripReason          string  `json:"trip_reason,omitempty"`
+	ClusterSynced       bool    `json:"cluster_synced"`
 }
 
 // Router implements domain.LoadBalancer over cached ability routing snapshots.
 type Router struct {
 	cache *cache.Manager
 	cfg   RouterConfig
+
+	rdb    *redis.Client
+	nodeID string
+	log    *slog.Logger
 
 	mu     sync.RWMutex
 	states map[uint64]*channelState
@@ -103,17 +129,132 @@ func (r *Router) ReleaseInflight(channelID uint64) {
 	}
 }
 
+// EnableClusterSync hydrates active breaker states from Redis and subscribes to peer broadcasts until ctx is canceled.
+func (r *Router) EnableClusterSync(ctx context.Context, rdb *redis.Client, log *slog.Logger) error {
+	if rdb == nil {
+		return nil
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	r.rdb = rdb
+	r.nodeID = idgen.NewUUIDv7()
+	r.log = log
+
+	// Cold-start hydration of active cluster breaker states.
+	iter := rdb.Scan(ctx, 0, breakerKeyPrefix+"*", 100).Iterator()
+	for iter.Next(ctx) {
+		raw, err := rdb.Get(ctx, iter.Val()).Result()
+		if err != nil {
+			continue
+		}
+		var p breakerSyncPayload
+		if err := json.Unmarshal([]byte(raw), &p); err != nil || p.ChannelID == 0 {
+			continue
+		}
+		r.getOrCreateState(p.ChannelID).applyRemoteSync(r.cfg.NowFn(), p.State, p.Reason, p.UntilUnixMs)
+	}
+	if err := iter.Err(); err != nil {
+		log.Warn("scan cluster breaker keys failed during hydration", slog.Any("err", err))
+	}
+
+	pubsub := rdb.Subscribe(ctx, breakerSyncChannel)
+	if _, err := pubsub.Receive(ctx); err != nil {
+		_ = pubsub.Close()
+		return fmt.Errorf("subscribe %s: %w", breakerSyncChannel, err)
+	}
+	ch := pubsub.Channel()
+	go func() {
+		defer func() { _ = pubsub.Close() }()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case msg, ok := <-ch:
+				if !ok {
+					return
+				}
+				r.handleBreakerSyncMsg(msg.Payload)
+			}
+		}
+	}()
+	return nil
+}
+
+func (r *Router) handleBreakerSyncMsg(payload string) {
+	var ev breakerSyncPayload
+	if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+		if r.log != nil {
+			r.log.Warn("invalid cluster breaker payload", slog.Any("err", err))
+		}
+		return
+	}
+	if ev.NodeID == r.nodeID || ev.ChannelID == 0 {
+		return
+	}
+	r.getOrCreateState(ev.ChannelID).applyRemoteSync(r.cfg.NowFn(), ev.State, ev.Reason, ev.UntilUnixMs)
+}
+
+func (r *Router) syncStateToCluster(channelID uint64, tr breakerTransition) {
+	if r.rdb == nil || !tr.Changed {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	nowMs := r.cfg.NowFn().UnixMilli()
+	payload := breakerSyncPayload{
+		NodeID:      r.nodeID,
+		ChannelID:   channelID,
+		State:       tr.State,
+		Reason:      tr.Reason,
+		UntilUnixMs: tr.UntilUnixMs,
+		UpdatedAtMs: nowMs,
+	}
+	key := fmt.Sprintf("%s%d", breakerKeyPrefix, channelID)
+	switch tr.State {
+	case "closed":
+		if err := r.rdb.Del(ctx, key).Err(); err != nil && r.log != nil {
+			r.log.Warn("delete cluster breaker key failed", slog.Uint64("channel_id", channelID), slog.Any("err", err))
+		}
+	case "open", "cooling_429":
+		ttlMs := tr.UntilUnixMs - nowMs
+		if ttlMs < 1000 {
+			ttlMs = 1000
+		}
+		if b, err := json.Marshal(payload); err == nil {
+			if err := r.rdb.Set(ctx, key, b, time.Duration(ttlMs)*time.Millisecond).Err(); err != nil && r.log != nil {
+				r.log.Warn("set cluster breaker key failed", slog.Uint64("channel_id", channelID), slog.Any("err", err))
+			}
+		}
+	case "hard_tripped":
+		if b, err := json.Marshal(payload); err == nil {
+			if err := r.rdb.Set(ctx, key, b, 24*time.Hour).Err(); err != nil && r.log != nil {
+				r.log.Warn("set hard_tripped cluster breaker key failed", slog.Uint64("channel_id", channelID), slog.Any("err", err))
+			}
+		}
+	}
+	if b, err := json.Marshal(payload); err == nil {
+		if err := r.rdb.Publish(ctx, breakerSyncChannel, string(b)).Err(); err != nil && r.log != nil {
+			r.log.Warn("publish cluster breaker state failed", slog.Uint64("channel_id", channelID), slog.Any("err", err))
+		}
+	}
+}
+
 func (r *Router) ReportSuccess(channelID uint64, ttftMs, tpotMs float64) {
-	r.getOrCreateState(channelID).reportSuccess(r.cfg.NowFn(), ttftMs, tpotMs)
+	tr := r.getOrCreateState(channelID).reportSuccess(r.cfg.NowFn(), ttftMs, tpotMs)
+	r.syncStateToCluster(channelID, tr)
 }
 
 func (r *Router) ReportFailure(channelID uint64, statusCode int, retryAfterSec int, slowTTFT bool) {
-	r.getOrCreateState(channelID).reportFailure(r.cfg.NowFn(), statusCode, retryAfterSec, slowTTFT)
+	tr := r.getOrCreateState(channelID).reportFailure(r.cfg.NowFn(), statusCode, retryAfterSec, slowTTFT)
+	r.syncStateToCluster(channelID, tr)
 }
 
-// ResetChannel clears in-memory circuit-breaker state for channelID.
+// ResetChannel clears in-memory and cluster-shared circuit-breaker state for channelID.
 func (r *Router) ResetChannel(channelID uint64) {
 	r.getOrCreateState(channelID).reset()
+	r.syncStateToCluster(channelID, breakerTransition{Changed: true, State: "closed"})
 }
 
 // SelectChannel filters healthy channels in the highest available priority tier,
@@ -255,6 +396,7 @@ func (r *Router) RuntimeStats(ctx context.Context) ([]ChannelRuntimeStat, error)
 			WindowRequests:      totalReq,
 			WindowFailures:      totalFail,
 			TripReason:          reason,
+			ClusterSynced:       r.rdb != nil,
 		})
 	}
 

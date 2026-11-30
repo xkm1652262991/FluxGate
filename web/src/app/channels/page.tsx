@@ -198,6 +198,7 @@ export default function ChannelsPage() {
   };
 
   const statList = Object.values(statsMap);
+  const clusterSynced = statList.some((s) => s.cluster_synced);
   const healthyCount = statList.filter((s) => s.breaker_state === "closed").length;
   const coolingCount = statList.filter((s) => s.breaker_state === "cooling_429").length;
   const openCount = statList.filter((s) => s.breaker_state === "open" || s.breaker_state === "half_open").length;
@@ -208,9 +209,17 @@ export default function ChannelsPage() {
       <div className="space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-white">
-              上游渠道、熔断与动态计费目录
-            </h1>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="text-2xl font-semibold tracking-tight text-white">
+                上游渠道、熔断与动态计费目录
+              </h1>
+              {clusterSynced && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  Redis 集群熔断同步
+                </span>
+              )}
+            </div>
             <p className="text-sm text-slate-400">
               实时 Peak-EWMA 延迟评分、P2C 负载均衡、L1/L2/L3 熔断状态与可热更新模型定价表
             </p>

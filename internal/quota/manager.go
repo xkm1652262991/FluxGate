@@ -25,7 +25,15 @@ const (
 var (
 	initHashIfMissingScript = redis.NewScript(`
 if redis.call('EXISTS', KEYS[1]) == 0 then
-    redis.call('HSET', KEYS[1], 'avail', tostring(ARGV[1]), 'frozen', '0')
+    redis.call('HSET', KEYS[1],
+        'avail', tostring(ARGV[1]),
+        'frozen', '0',
+        'p_period', tostring(ARGV[2]),
+        'p_limit', tostring(ARGV[3]),
+        'p_win', tostring(ARGV[4]),
+        'p_used', tostring(ARGV[5]),
+        'p_frozen', '0'
+    )
     return 1
 end
 return 0
@@ -33,7 +41,16 @@ return 0
 
 	initKeyIfMissingScript = redis.NewScript(`
 if redis.call('EXISTS', KEYS[1]) == 0 then
-    redis.call('HSET', KEYS[1], 'avail', tostring(ARGV[1]), 'frozen', '0', 'unlimited', tostring(ARGV[2]))
+    redis.call('HSET', KEYS[1],
+        'avail', tostring(ARGV[1]),
+        'frozen', '0',
+        'unlimited', tostring(ARGV[2]),
+        'p_period', tostring(ARGV[3]),
+        'p_limit', tostring(ARGV[4]),
+        'p_win', tostring(ARGV[5]),
+        'p_used', tostring(ARGV[6]),
+        'p_frozen', '0'
+    )
     return 1
 end
 return 0
@@ -46,9 +63,36 @@ end
 return 0
 `)
 
+	syncTenantBudgetScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    local old_period = redis.call('HGET', KEYS[1], 'p_period') or 'none'
+    local old_win = redis.call('HGET', KEYS[1], 'p_win') or ''
+    redis.call('HSET', KEYS[1], 'p_period', tostring(ARGV[1]), 'p_limit', tostring(ARGV[2]))
+    if tostring(ARGV[3]) == '' then
+        redis.call('HSET', KEYS[1], 'p_win', '', 'p_used', '0', 'p_frozen', '0')
+    elseif old_period ~= tostring(ARGV[1]) or old_win ~= tostring(ARGV[3]) then
+        redis.call('HSET', KEYS[1], 'p_win', tostring(ARGV[3]), 'p_used', tostring(ARGV[4]), 'p_frozen', '0')
+    end
+    return 1
+end
+return 0
+`)
+
 	syncKeyIfExistsScript = redis.NewScript(`
 if redis.call('EXISTS', KEYS[1]) == 1 then
-    redis.call('HSET', KEYS[1], 'avail', tostring(ARGV[1]), 'unlimited', tostring(ARGV[2]))
+    local old_period = redis.call('HGET', KEYS[1], 'p_period') or 'none'
+    local old_win = redis.call('HGET', KEYS[1], 'p_win') or ''
+    redis.call('HSET', KEYS[1],
+        'avail', tostring(ARGV[1]),
+        'unlimited', tostring(ARGV[2]),
+        'p_period', tostring(ARGV[3]),
+        'p_limit', tostring(ARGV[4])
+    )
+    if tostring(ARGV[5]) == '' then
+        redis.call('HSET', KEYS[1], 'p_win', '', 'p_used', '0', 'p_frozen', '0')
+    elseif old_period ~= tostring(ARGV[3]) or old_win ~= tostring(ARGV[5]) then
+        redis.call('HSET', KEYS[1], 'p_win', tostring(ARGV[5]), 'p_used', tostring(ARGV[6]), 'p_frozen', '0')
+    end
     return 1
 end
 return 0
@@ -156,8 +200,11 @@ func (m *Manager) Reserve(ctx context.Context, reqID string, tenantID, keyID uin
 	}
 
 	for attempt := 0; attempt < 3; attempt++ {
-		nowMs := m.nowFn().UnixMilli()
-		raw, err := m.reserveScript.Run(ctx, m.rdb, keys, reqID, keyID, reserveQuota, nowMs, m.leaseMs).Result()
+		now := m.nowFn()
+		nowMs := now.UnixMilli()
+		dayWin := domain.BudgetWindowKey(domain.BudgetPeriodDaily, now)
+		monthWin := domain.BudgetWindowKey(domain.BudgetPeriodMonthly, now)
+		raw, err := m.reserveScript.Run(ctx, m.rdb, keys, reqID, keyID, reserveQuota, nowMs, m.leaseMs, dayWin, monthWin).Result()
 		if err != nil {
 			return nil, fmt.Errorf("quota reserve lua: %w", err)
 		}
@@ -264,7 +311,17 @@ func (m *Manager) CreditTenant(ctx context.Context, tenantID uint64, deltaQuota 
 	return creditIfExistsScript.Run(ctx, m.rdb, []string{acctKey(tenantID)}, deltaQuota).Err()
 }
 
-// SyncAPIKeyLimit updates cached Redis APIKey sub-cap metadata if currently hydrated.
+// SyncTenantBudget updates cached Redis periodic budget policy fields if currently hydrated.
+func (m *Manager) SyncTenantBudget(ctx context.Context, t *domain.Tenant) error {
+	if m.rdb == nil || t == nil {
+		return nil
+	}
+	now := m.nowFn()
+	period, limit, win, used := normalizeBudgetArgs(t.BudgetPeriod, t.BudgetLimitQuota, t.BudgetPeriodKey, t.BudgetUsedQuota, now)
+	return syncTenantBudgetScript.Run(ctx, m.rdb, []string{acctKey(t.ID)}, period, limit, win, used).Err()
+}
+
+// SyncAPIKeyLimit updates cached Redis APIKey sub-cap and periodic budget metadata if currently hydrated.
 func (m *Manager) SyncAPIKeyLimit(ctx context.Context, k *domain.APIKey) error {
 	if m.rdb == nil || k == nil {
 		return nil
@@ -276,7 +333,9 @@ func (m *Manager) SyncAPIKeyLimit(ctx context.Context, k *domain.APIKey) error {
 	} else {
 		avail = max(0, k.QuotaLimit-k.UsedQuota)
 	}
-	return syncKeyIfExistsScript.Run(ctx, m.rdb, []string{apiKeyQuotaKey(k.TenantID, k.ID)}, avail, unlimited).Err()
+	now := m.nowFn()
+	period, limit, win, used := normalizeBudgetArgs(k.BudgetPeriod, k.BudgetLimitQuota, k.BudgetPeriodKey, k.BudgetUsedQuota, now)
+	return syncKeyIfExistsScript.Run(ctx, m.rdb, []string{apiKeyQuotaKey(k.TenantID, k.ID)}, avail, unlimited, period, limit, win, used).Err()
 }
 
 // GetTenantRuntimeQuota reads live Redis avail & frozen balances if hydrated.
@@ -296,6 +355,47 @@ func (m *Manager) GetTenantRuntimeQuota(ctx context.Context, tenantID uint64) (a
 	return avail, frozen, true, nil
 }
 
+// GetTenantRuntimeBudget returns live periodic budget usage, frozen amount, and next reset time for tenant.
+func (m *Manager) GetTenantRuntimeBudget(ctx context.Context, t *domain.Tenant) (used, frozen int64, resetAt *time.Time) {
+	if t == nil {
+		return 0, 0, nil
+	}
+	return m.readRuntimeBudget(ctx, acctKey(t.ID), t.BudgetPeriod, t.BudgetPeriodKey, t.BudgetUsedQuota)
+}
+
+// GetAPIKeyRuntimeBudget returns live periodic budget usage, frozen amount, and next reset time for key.
+func (m *Manager) GetAPIKeyRuntimeBudget(ctx context.Context, k *domain.APIKey) (used, frozen int64, resetAt *time.Time) {
+	if k == nil {
+		return 0, 0, nil
+	}
+	return m.readRuntimeBudget(ctx, apiKeyQuotaKey(k.TenantID, k.ID), k.BudgetPeriod, k.BudgetPeriodKey, k.BudgetUsedQuota)
+}
+
+func (m *Manager) readRuntimeBudget(ctx context.Context, redisKey, rawPeriod, dbWin string, dbUsed int64) (used, frozen int64, resetAt *time.Time) {
+	now := m.nowFn()
+	period := domain.NormalizeBudgetPeriod(rawPeriod)
+	if period == "" || period == domain.BudgetPeriodNone {
+		return 0, 0, nil
+	}
+	resetAt = domain.NextBudgetResetTime(period, now)
+	targetWin := domain.BudgetWindowKey(period, now)
+	used = domain.EffectiveBudgetUsed(period, dbWin, dbUsed, now)
+
+	if m.rdb == nil {
+		return used, 0, resetAt
+	}
+	vals, err := m.rdb.HGetAll(ctx, redisKey).Result()
+	if err != nil || len(vals) == 0 {
+		return used, 0, resetAt
+	}
+	if vals["p_win"] != targetWin || domain.NormalizeBudgetPeriod(vals["p_period"]) != period {
+		return 0, 0, resetAt
+	}
+	used, _ = strconv.ParseInt(vals["p_used"], 10, 64)
+	frozen, _ = strconv.ParseInt(vals["p_frozen"], 10, 64)
+	return used, frozen, resetAt
+}
+
 // GetReservationInfo reads keyID and reserved quota for an existing reservation hash.
 func (m *Manager) GetReservationInfo(ctx context.Context, tenantID uint64, reqID string) (keyID uint64, reserved int64, ok bool, err error) {
 	if m.rdb == nil {
@@ -313,6 +413,17 @@ func (m *Manager) GetReservationInfo(ctx context.Context, tenantID uint64, reqID
 	return keyID, reserved, true, nil
 }
 
+func normalizeBudgetArgs(rawPeriod string, limit int64, dbWin string, dbUsed int64, now time.Time) (period string, pLimit int64, targetWin string, used int64) {
+	period = domain.NormalizeBudgetPeriod(rawPeriod)
+	if period == "" {
+		period = domain.BudgetPeriodNone
+	}
+	pLimit = max(int64(0), limit)
+	targetWin = domain.BudgetWindowKey(period, now)
+	used = domain.EffectiveBudgetUsed(period, dbWin, dbUsed, now)
+	return period, pLimit, targetWin, used
+}
+
 func (m *Manager) hydrateTenant(ctx context.Context, tenantID uint64) error {
 	_, err, _ := m.sf.Do(fmt.Sprintf("hydrate:t:%d", tenantID), func() (any, error) {
 		t, err := m.tenantRepo.GetByID(ctx, tenantID)
@@ -323,7 +434,8 @@ func (m *Manager) hydrateTenant(ctx context.Context, tenantID uint64) error {
 			return nil, domain.ErrNotFound("tenant not found")
 		}
 		avail := max(int64(0), t.AvailableQuota())
-		if err := initHashIfMissingScript.Run(ctx, m.rdb, []string{acctKey(tenantID)}, avail).Err(); err != nil {
+		period, pLimit, win, used := normalizeBudgetArgs(t.BudgetPeriod, t.BudgetLimitQuota, t.BudgetPeriodKey, t.BudgetUsedQuota, m.nowFn())
+		if err := initHashIfMissingScript.Run(ctx, m.rdb, []string{acctKey(tenantID)}, avail, period, pLimit, win, used).Err(); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -347,7 +459,8 @@ func (m *Manager) hydrateAPIKey(ctx context.Context, tenantID, keyID uint64) err
 		} else {
 			avail = max(int64(0), k.QuotaLimit-k.UsedQuota)
 		}
-		if err := initKeyIfMissingScript.Run(ctx, m.rdb, []string{apiKeyQuotaKey(tenantID, keyID)}, avail, unlimited).Err(); err != nil {
+		period, pLimit, win, used := normalizeBudgetArgs(k.BudgetPeriod, k.BudgetLimitQuota, k.BudgetPeriodKey, k.BudgetUsedQuota, m.nowFn())
+		if err := initKeyIfMissingScript.Run(ctx, m.rdb, []string{apiKeyQuotaKey(tenantID, keyID)}, avail, unlimited, period, pLimit, win, used).Err(); err != nil {
 			return nil, err
 		}
 		return nil, nil

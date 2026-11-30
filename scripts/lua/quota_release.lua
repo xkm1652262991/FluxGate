@@ -26,15 +26,23 @@ end
 
 local kid = to_num(redis.call('HGET', KEYS[3], 'kid'), 0)
 local reserved = to_num(redis.call('HGET', KEYS[3], 'reserved'), 0)
+local resv_acct_win = redis.call('HGET', KEYS[3], 'acct_p_win') or ''
+local resv_key_win = redis.call('HGET', KEYS[3], 'key_p_win') or ''
 
 redis.call('HINCRBY', KEYS[1], 'frozen', -reserved)
 redis.call('HINCRBY', KEYS[1], 'avail', reserved)
+if resv_acct_win ~= '' and redis.call('HGET', KEYS[1], 'p_win') == resv_acct_win then
+    redis.call('HINCRBY', KEYS[1], 'p_frozen', -reserved)
+end
 
 if kid > 0 and redis.call('EXISTS', KEYS[2]) == 1 then
     local unlimited = to_num(redis.call('HGET', KEYS[2], 'unlimited'), 1)
     if unlimited == 0 then
         redis.call('HINCRBY', KEYS[2], 'frozen', -reserved)
         redis.call('HINCRBY', KEYS[2], 'avail', reserved)
+    end
+    if resv_key_win ~= '' and redis.call('HGET', KEYS[2], 'p_win') == resv_key_win then
+        redis.call('HINCRBY', KEYS[2], 'p_frozen', -reserved)
     end
 end
 

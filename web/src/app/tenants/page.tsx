@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Check, Coins, Copy, KeyRound, Plus, TerminalSquare, Trash2, X } from "lucide-react";
+import { CalendarClock, Check, Coins, Copy, KeyRound, Plus, SlidersHorizontal, TerminalSquare, Trash2, X } from "lucide-react";
 
 import { AppShell } from "@/components/AppShell";
 import {
@@ -16,15 +16,23 @@ import {
   listUsageLogs,
   setSavedPlaygroundKey,
   updateAPIKey,
+  updateTenant,
 } from "@/lib/api";
 import {
   MICRO_QUOTA_PER_USD,
+  formatDateTime,
   formatMicroQuota,
   formatNumber,
   formatTime,
   formatUSD,
 } from "@/lib/format";
 import type { APIKey, QuotaLedgerEntry, Tenant, UsageLog } from "@/lib/types";
+
+function budgetPeriodLabel(period: string | undefined): string {
+  if (period === "daily") return "每日重置";
+  if (period === "monthly") return "每月重置";
+  return "未启用上限";
+}
 
 export default function TenantsPage() {
   const router = useRouter();
@@ -39,21 +47,44 @@ export default function TenantsPage() {
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState("");
 
-  // Modals
+  // Create tenant modal
   const [showNewTenant, setShowNewTenant] = useState(false);
   const [tenantName, setTenantName] = useState("");
   const [tenantTier, setTenantTier] = useState("default");
   const [tenantUSD, setTenantUSD] = useState(20);
+  const [tenantBudgetPeriod, setTenantBudgetPeriod] = useState<"none" | "daily" | "monthly">("none");
+  const [tenantBudgetUSD, setTenantBudgetUSD] = useState(5);
 
+  // Edit active tenant budget/limits modal
+  const [showEditTenantBudget, setShowEditTenantBudget] = useState(false);
+  const [editTenantPeriod, setEditTenantPeriod] = useState<"none" | "daily" | "monthly">("none");
+  const [editTenantBudgetUSD, setEditTenantBudgetUSD] = useState(5);
+  const [editTenantRPM, setEditTenantRPM] = useState(600);
+  const [editTenantTPM, setEditTenantTPM] = useState(500000);
+  const [editTenantInf, setEditTenantInf] = useState(50);
+
+  // Grant quota modal
   const [showGrant, setShowGrant] = useState(false);
   const [grantUSD, setGrantUSD] = useState(10);
 
+  // Create API key modal
   const [showNewKey, setShowNewKey] = useState(false);
   const [keyName, setKeyName] = useState("app-service-key");
   const [keyRPM, setKeyRPM] = useState(120);
   const [keyTPM, setKeyTPM] = useState(100000);
   const [keyMaxInf, setKeyMaxInf] = useState(20);
   const [keyCap, setKeyCap] = useState(-1);
+  const [keyBudgetPeriod, setKeyBudgetPeriod] = useState<"none" | "daily" | "monthly">("none");
+  const [keyBudgetUSD, setKeyBudgetUSD] = useState(2);
+
+  // Edit API key budget/limits modal
+  const [editingKey, setEditingKey] = useState<APIKey | null>(null);
+  const [editKeyPeriod, setEditKeyPeriod] = useState<"none" | "daily" | "monthly">("none");
+  const [editKeyBudgetUSD, setEditKeyBudgetUSD] = useState(0);
+  const [editKeyCap, setEditKeyCap] = useState(-1);
+  const [editKeyRPM, setEditKeyRPM] = useState(120);
+  const [editKeyTPM, setEditKeyTPM] = useState(100000);
+  const [editKeyInf, setEditKeyInf] = useState(20);
 
   const loadAll = useCallback(async () => {
     try {
@@ -86,6 +117,34 @@ export default function TenantsPage() {
 
   const activeTenant = tenants.find((t) => t.id === selectedTenantId);
 
+  const openEditTenantModal = () => {
+    if (!activeTenant) return;
+    const p = activeTenant.budget_period === "daily" || activeTenant.budget_period === "monthly" ? activeTenant.budget_period : "none";
+    setEditTenantPeriod(p);
+    setEditTenantBudgetUSD(
+      activeTenant.budget_limit_quota > 0
+        ? Number((activeTenant.budget_limit_quota / MICRO_QUOTA_PER_USD).toFixed(4))
+        : 5,
+    );
+    setEditTenantRPM(activeTenant.rpm_limit);
+    setEditTenantTPM(activeTenant.tpm_limit);
+    setEditTenantInf(activeTenant.max_inflight);
+    setShowEditTenantBudget(true);
+  };
+
+  const openEditKeyModal = (k: APIKey) => {
+    const p = k.budget_period === "daily" || k.budget_period === "monthly" ? k.budget_period : "none";
+    setEditingKey(k);
+    setEditKeyPeriod(p);
+    setEditKeyBudgetUSD(
+      k.budget_limit_quota > 0 ? Number((k.budget_limit_quota / MICRO_QUOTA_PER_USD).toFixed(4)) : 2,
+    );
+    setEditKeyCap(k.quota_limit);
+    setEditKeyRPM(k.rpm_limit);
+    setEditKeyTPM(k.tpm_limit);
+    setEditKeyInf(k.max_inflight);
+  };
+
   const handleCreateTenant = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
@@ -96,13 +155,36 @@ export default function TenantsPage() {
         rpm_limit: 600,
         tpm_limit: 500000,
         max_inflight: 50,
+        budget_period: tenantBudgetPeriod,
+        budget_limit_quota:
+          tenantBudgetPeriod === "none" ? 0 : Math.max(0, Math.round(tenantBudgetUSD * MICRO_QUOTA_PER_USD)),
       });
       setShowNewTenant(false);
       setTenantName("");
+      setTenantBudgetPeriod("none");
       setSelectedTenantId(created.id);
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "创建租户失败");
+    }
+  };
+
+  const handleUpdateTenantBudget = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeTenant) return;
+    try {
+      await updateTenant(activeTenant.id, {
+        budget_period: editTenantPeriod,
+        budget_limit_quota:
+          editTenantPeriod === "none" ? 0 : Math.max(0, Math.round(editTenantBudgetUSD * MICRO_QUOTA_PER_USD)),
+        rpm_limit: Number(editTenantRPM),
+        tpm_limit: Number(editTenantTPM),
+        max_inflight: Number(editTenantInf),
+      });
+      setShowEditTenantBudget(false);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "更新租户周期预算失败");
     }
   };
 
@@ -129,13 +211,37 @@ export default function TenantsPage() {
         rpm_limit: Number(keyRPM),
         tpm_limit: Number(keyTPM),
         max_inflight: Number(keyMaxInf),
+        budget_period: keyBudgetPeriod,
+        budget_limit_quota:
+          keyBudgetPeriod === "none" ? 0 : Math.max(0, Math.round(keyBudgetUSD * MICRO_QUOTA_PER_USD)),
       });
       setRevealedKey(res.raw_key);
       setSavedPlaygroundKey(res.raw_key);
       setShowNewKey(false);
+      setKeyBudgetPeriod("none");
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "签发 API 密钥失败");
+    }
+  };
+
+  const handleUpdateKeyBudget = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingKey) return;
+    try {
+      await updateAPIKey(editingKey.id, {
+        quota_limit: Number(editKeyCap),
+        rpm_limit: Number(editKeyRPM),
+        tpm_limit: Number(editKeyTPM),
+        max_inflight: Number(editKeyInf),
+        budget_period: editKeyPeriod,
+        budget_limit_quota:
+          editKeyPeriod === "none" ? 0 : Math.max(0, Math.round(editKeyBudgetUSD * MICRO_QUOTA_PER_USD)),
+      });
+      setEditingKey(null);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "更新密钥预算配置失败");
     }
   };
 
@@ -147,6 +253,19 @@ export default function TenantsPage() {
       ? Math.min(100, (activeTenant.used_quota / activeTenant.total_quota) * 100)
       : 0;
 
+  const tenantBudgetEnabled =
+    activeTenant &&
+    (activeTenant.budget_period === "daily" || activeTenant.budget_period === "monthly") &&
+    activeTenant.budget_limit_quota > 0;
+  const tenantBudgetUsed = activeTenant
+    ? (activeTenant.runtime_budget_used ?? activeTenant.budget_used_quota ?? 0) +
+      (activeTenant.runtime_budget_frozen ?? 0)
+    : 0;
+  const tenantBudgetPct =
+    tenantBudgetEnabled && activeTenant.budget_limit_quota > 0
+      ? Math.min(100, (tenantBudgetUsed / activeTenant.budget_limit_quota) * 100)
+      : 0;
+
   return (
     <AppShell>
       <div className="space-y-6">
@@ -154,10 +273,10 @@ export default function TenantsPage() {
           <div>
             <h1 className="text-2xl font-semibold tracking-tight text-white">企业租户与分布式配额账本</h1>
             <p className="text-sm text-slate-400">
-              对比 Redis 实时热余额、流式预冻结金额与数据库不可变结算账本
+              实时对照 Redis 热余额、流式预冻结金额、自动清零周期预算与数据库不可变结算账本
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               value={selectedTenantId}
               onChange={(e) => setSelectedTenantId(Number(e.target.value))}
@@ -169,6 +288,14 @@ export default function TenantsPage() {
                 </option>
               ))}
             </select>
+            <button
+              type="button"
+              onClick={openEditTenantModal}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-2 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25"
+            >
+              <CalendarClock className="h-3.5 w-3.5" />
+              预算设置
+            </button>
             <button
               type="button"
               onClick={() => setShowGrant(true)}
@@ -194,9 +321,9 @@ export default function TenantsPage() {
           </div>
         )}
 
-        {/* Three-State Quota Reconciliation Banner */}
+        {/* Four-Card Quota & Periodic Budget Banner */}
         {activeTenant && (
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
             <div className="rounded-xl border border-slate-800/80 bg-[#0f1624] p-4">
               <div className="flex items-center justify-between text-xs text-slate-400">
                 <span>Redis 实时可用余额</span>
@@ -228,12 +355,62 @@ export default function TenantsPage() {
                 <span>数据库已结算账本</span>
                 <span className="text-xs text-slate-400 tabular-nums">已消耗 {usedPct.toFixed(2)}%</span>
               </div>
-              <div className="mt-2 text-2xl font-semibold text-emerald-300 tabular-nums">
+              <div className="mt-2 text-xl font-semibold text-emerald-300 tabular-nums">
                 {formatUSD(activeTenant.used_quota)} / {formatUSD(activeTenant.total_quota)}
               </div>
               <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
                 <div className="h-full bg-emerald-500" style={{ width: `${usedPct}%` }} />
               </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800/80 bg-[#0f1624] p-4">
+              <div className="flex items-center justify-between text-xs text-slate-400">
+                <span>周期预算管控（自动清零）</span>
+                <span
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                    tenantBudgetEnabled ? "bg-cyan-500/15 text-cyan-300" : "bg-slate-800 text-slate-400"
+                  }`}
+                >
+                  {budgetPeriodLabel(activeTenant.budget_period)}
+                </span>
+              </div>
+              {tenantBudgetEnabled ? (
+                <>
+                  <div className="mt-2 text-xl font-semibold text-cyan-200 tabular-nums">
+                    {formatUSD(tenantBudgetUsed)} / {formatUSD(activeTenant.budget_limit_quota)}
+                  </div>
+                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className={`h-full transition-all ${
+                        tenantBudgetPct >= 95
+                          ? "bg-rose-500"
+                          : tenantBudgetPct >= 80
+                            ? "bg-amber-400"
+                            : "bg-cyan-400"
+                      }`}
+                      style={{ width: `${tenantBudgetPct}%` }}
+                    />
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
+                    <span>占周期上限 {tenantBudgetPct.toFixed(1)}%</span>
+                    <span>
+                      下次清零：{activeTenant.budget_reset_at ? formatDateTime(activeTenant.budget_reset_at) : "-"}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="mt-2 text-sm font-medium text-slate-400">仅受总授信余额约束</div>
+                  <button
+                    type="button"
+                    onClick={openEditTenantModal}
+                    className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-indigo-300 hover:text-indigo-200"
+                  >
+                    <CalendarClock className="h-3.5 w-3.5" />
+                    立即开启日/月自动预算重置 →
+                  </button>
+                </>
+              )}
             </div>
           </div>
         )}
@@ -297,68 +474,102 @@ export default function TenantsPage() {
                   <th className="px-4 py-2.5 font-medium">名称 / 前缀</th>
                   <th className="px-4 py-2.5 font-medium">状态</th>
                   <th className="px-4 py-2.5 font-medium">限流阈值 (RPM / TPM / 并发)</th>
-                  <th className="px-4 py-2.5 font-medium">配额消耗</th>
+                  <th className="px-4 py-2.5 font-medium">总配额消耗</th>
+                  <th className="px-4 py-2.5 font-medium">周期预算 (自动清零)</th>
                   <th className="px-4 py-2.5 text-right font-medium">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60 tabular-nums">
                 {keys.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                    <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
                       当前租户暂未签发任何 API 密钥。
                     </td>
                   </tr>
                 ) : (
-                  keys.map((k) => (
-                    <tr key={k.id} className="hover:bg-slate-800/30">
-                      <td className="px-4 py-2.5">
-                        <div className="font-medium text-white">{k.name}</div>
-                        <div className="font-mono text-[11px] text-slate-400">{k.key_prefix}••••••••</div>
-                      </td>
-                      <td className="px-4 py-2.5">
-                        <span
-                          className={`rounded px-2 py-0.5 font-medium ${
-                            k.status === 1
-                              ? "bg-emerald-500/15 text-emerald-300"
-                              : "bg-rose-500/15 text-rose-300"
-                          }`}
-                        >
-                          {k.status === 1 ? "启用" : "停用"}
-                        </span>
-                      </td>
-                      <td className="px-4 py-2.5 text-slate-300">
-                        {formatNumber(k.rpm_limit)} / {formatNumber(k.tpm_limit)} / {k.max_inflight}
-                      </td>
-                      <td className="px-4 py-2.5 text-slate-300">
-                        {formatMicroQuota(k.used_quota)} /{" "}
-                        {k.quota_limit < 0 ? "不限（共享租户池）" : formatMicroQuota(k.quota_limit)}
-                      </td>
-                      <td className="px-4 py-2.5 text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await updateAPIKey(k.id, { status: k.status === 1 ? 2 : 1 });
-                              await loadAll();
-                            }}
-                            className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                  keys.map((k) => {
+                    const kbEnabled = (k.budget_period === "daily" || k.budget_period === "monthly") && k.budget_limit_quota > 0;
+                    const kbUsed = (k.runtime_budget_used ?? k.budget_used_quota ?? 0) + (k.runtime_budget_frozen ?? 0);
+                    const kbPct = kbEnabled ? Math.min(100, (kbUsed / k.budget_limit_quota) * 100) : 0;
+                    return (
+                      <tr key={k.id} className="hover:bg-slate-800/30">
+                        <td className="px-4 py-2.5">
+                          <div className="font-medium text-white">{k.name}</div>
+                          <div className="font-mono text-[11px] text-slate-400">{k.key_prefix}••••••••</div>
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <span
+                            className={`rounded px-2 py-0.5 font-medium ${
+                              k.status === 1
+                                ? "bg-emerald-500/15 text-emerald-300"
+                                : "bg-rose-500/15 text-rose-300"
+                            }`}
                           >
-                            {k.status === 1 ? "停用" : "启用"}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await deleteAPIKey(k.id);
-                              await loadAll();
-                            }}
-                            className="rounded border border-rose-500/30 p-1 text-rose-300 hover:bg-rose-500/15"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))
+                            {k.status === 1 ? "启用" : "停用"}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-300">
+                          {formatNumber(k.rpm_limit)} / {formatNumber(k.tpm_limit)} / {k.max_inflight}
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-300">
+                          {formatMicroQuota(k.used_quota)} /{" "}
+                          {k.quota_limit < 0 ? "共享租户池" : formatMicroQuota(k.quota_limit)}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          {kbEnabled ? (
+                            <div className="min-w-[160px]">
+                              <div className="flex items-center justify-between text-[11px] text-cyan-200">
+                                <span>{budgetPeriodLabel(k.budget_period)}</span>
+                                <span>
+                                  {formatUSD(kbUsed)} / {formatUSD(k.budget_limit_quota)}
+                                </span>
+                              </div>
+                              <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-slate-800">
+                                <div
+                                  className={`h-full ${kbPct >= 90 ? "bg-rose-500" : "bg-cyan-400"}`}
+                                  style={{ width: `${kbPct}%` }}
+                                />
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-slate-500">无限制</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openEditKeyModal(k)}
+                              className="inline-flex items-center gap-1 rounded border border-indigo-500/30 px-2 py-1 text-[11px] text-indigo-300 hover:bg-indigo-500/15"
+                            >
+                              <SlidersHorizontal className="h-3 w-3" />
+                              预算
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await updateAPIKey(k.id, { status: k.status === 1 ? 2 : 1 });
+                                await loadAll();
+                              }}
+                              className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                            >
+                              {k.status === 1 ? "停用" : "启用"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await deleteAPIKey(k.id);
+                                await loadAll();
+                              }}
+                              className="rounded border border-rose-500/30 p-1 text-rose-300 hover:bg-rose-500/15"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -465,7 +676,7 @@ export default function TenantsPage() {
         </div>
       </div>
 
-      {/* Modals */}
+      {/* Create Tenant Modal */}
       {showNewTenant && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
           <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-[#0f1624] p-6">
@@ -485,27 +696,54 @@ export default function TenantsPage() {
                   className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
                 />
               </div>
-              <div>
-                <label className="mb-1 block text-slate-300">路由等级分组</label>
-                <select
-                  value={tenantTier}
-                  onChange={(e) => setTenantTier(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
-                >
-                  <option value="default">default（默认）</option>
-                  <option value="vip">vip（9折）</option>
-                  <option value="enterprise">enterprise（8折）</option>
-                </select>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-slate-300">路由等级分组</label>
+                  <select
+                    value={tenantTier}
+                    onChange={(e) => setTenantTier(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
+                  >
+                    <option value="default">default（默认）</option>
+                    <option value="vip">vip（9折）</option>
+                    <option value="enterprise">enterprise（8折）</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-300">初始授信总额 (USD)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={tenantUSD}
+                    onChange={(e) => setTenantUSD(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
+                  />
+                </div>
               </div>
-              <div>
-                <label className="mb-1 block text-slate-300">初始授信额度 (USD)</label>
-                <input
-                  type="number"
-                  step="0.1"
-                  value={tenantUSD}
-                  onChange={(e) => setTenantUSD(Number(e.target.value))}
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
-                />
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-slate-300">周期预算重置</label>
+                  <select
+                    value={tenantBudgetPeriod}
+                    onChange={(e) => setTenantBudgetPeriod(e.target.value as "none" | "daily" | "monthly")}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
+                  >
+                    <option value="none">不限周期</option>
+                    <option value="daily">每日自动清零 (UTC)</option>
+                    <option value="monthly">每月自动清零 (UTC)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-300">单周期预算上限 (USD)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    disabled={tenantBudgetPeriod === "none"}
+                    value={tenantBudgetUSD}
+                    onChange={(e) => setTenantBudgetUSD(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white disabled:opacity-40"
+                  />
+                </div>
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button
@@ -524,6 +762,94 @@ export default function TenantsPage() {
         </div>
       )}
 
+      {/* Edit Active Tenant Periodic Budget & Rate Limits Modal */}
+      {showEditTenantBudget && activeTenant && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-[#0f1624] p-6">
+            <div className="mb-4 flex items-center justify-between">
+              <h2 className="text-base font-semibold text-white">配置「{activeTenant.name}」预算与限流</h2>
+              <button type="button" onClick={() => setShowEditTenantBudget(false)} className="text-slate-400 hover:text-white">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <form onSubmit={handleUpdateTenantBudget} className="space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-slate-300">自动清零周期</label>
+                  <select
+                    value={editTenantPeriod}
+                    onChange={(e) => setEditTenantPeriod(e.target.value as "none" | "daily" | "monthly")}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
+                  >
+                    <option value="none">不启用周期上限</option>
+                    <option value="daily">每日零点自动清零 (UTC)</option>
+                    <option value="monthly">每月1日自动清零 (UTC)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-300">单周期上限 (USD)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    disabled={editTenantPeriod === "none"}
+                    value={editTenantBudgetUSD}
+                    onChange={(e) => setEditTenantBudgetUSD(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white disabled:opacity-40"
+                  />
+                </div>
+              </div>
+              {editTenantPeriod !== "none" && (
+                <div className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-3 py-2 text-[11px] text-cyan-200">
+                  折合 {formatMicroQuota(editTenantBudgetUSD * MICRO_QUOTA_PER_USD)}；Lua 预扣将在窗口翻篇时零开销自动清零。
+                </div>
+              )}
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="mb-1 block text-slate-300">租户 RPM</label>
+                  <input
+                    type="number"
+                    value={editTenantRPM}
+                    onChange={(e) => setEditTenantRPM(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-300">租户 TPM</label>
+                  <input
+                    type="number"
+                    value={editTenantTPM}
+                    onChange={(e) => setEditTenantTPM(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-300">最大并发流</label>
+                  <input
+                    type="number"
+                    value={editTenantInf}
+                    onChange={(e) => setEditTenantInf(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowEditTenantBudget(false)}
+                  className="rounded-lg border border-slate-700 px-4 py-2 text-slate-300"
+                >
+                  取消
+                </button>
+                <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white">
+                  保存并热同步
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Grant Quota Modal */}
       {showGrant && activeTenant && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
           <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-[#0f1624] p-6">
@@ -575,6 +901,7 @@ export default function TenantsPage() {
         </div>
       )}
 
+      {/* Create API Key Modal */}
       {showNewKey && activeTenant && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
           <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-[#0f1624] p-6">
@@ -596,7 +923,7 @@ export default function TenantsPage() {
               </div>
               <div className="grid grid-cols-3 gap-2">
                 <div>
-                  <label className="mb-1 block text-slate-300">每分钟请求限流 (RPM)</label>
+                  <label className="mb-1 block text-slate-300">每分钟请求 (RPM)</label>
                   <input
                     type="number"
                     value={keyRPM}
@@ -605,7 +932,7 @@ export default function TenantsPage() {
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-300">每分钟 Token 限流 (TPM)</label>
+                  <label className="mb-1 block text-slate-300">每分钟 Token (TPM)</label>
                   <input
                     type="number"
                     value={keyTPM}
@@ -624,13 +951,38 @@ export default function TenantsPage() {
                 </div>
               </div>
               <div>
-                <label className="mb-1 block text-slate-300">子配额上限（micro_quota，-1 表示共享租户池）</label>
+                <label className="mb-1 block text-slate-300">总配额上限（micro_quota，-1 表示共享租户池）</label>
                 <input
                   type="number"
                   value={keyCap}
                   onChange={(e) => setKeyCap(Number(e.target.value))}
                   className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
                 />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-slate-300">密钥周期预算</label>
+                  <select
+                    value={keyBudgetPeriod}
+                    onChange={(e) => setKeyBudgetPeriod(e.target.value as "none" | "daily" | "monthly")}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
+                  >
+                    <option value="none">不限周期</option>
+                    <option value="daily">每日自动清零</option>
+                    <option value="monthly">每月自动清零</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-300">单周期上限 (USD)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    disabled={keyBudgetPeriod === "none"}
+                    value={keyBudgetUSD}
+                    onChange={(e) => setKeyBudgetUSD(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white disabled:opacity-40"
+                  />
+                </div>
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button
@@ -642,6 +994,97 @@ export default function TenantsPage() {
                 </button>
                 <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white">
                   生成密钥
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit API Key Budget & Limits Modal */}
+      {editingKey && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-[#0f1624] p-6">
+            <div className="mb-4 flex items-center justify-between">
+              <h2 className="text-base font-semibold text-white">编辑密钥「{editingKey.name}」预算与限流</h2>
+              <button type="button" onClick={() => setEditingKey(null)} className="text-slate-400 hover:text-white">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <form onSubmit={handleUpdateKeyBudget} className="space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-slate-300">密钥周期预算</label>
+                  <select
+                    value={editKeyPeriod}
+                    onChange={(e) => setEditKeyPeriod(e.target.value as "none" | "daily" | "monthly")}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
+                  >
+                    <option value="none">不限周期</option>
+                    <option value="daily">每日自动清零</option>
+                    <option value="monthly">每月自动清零</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-300">单周期上限 (USD)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    disabled={editKeyPeriod === "none"}
+                    value={editKeyBudgetUSD}
+                    onChange={(e) => setEditKeyBudgetUSD(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white disabled:opacity-40"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block text-slate-300">总配额上限（micro_quota，-1 表示共享租户池）</label>
+                <input
+                  type="number"
+                  value={editKeyCap}
+                  onChange={(e) => setEditKeyCap(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
+                />
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="mb-1 block text-slate-300">RPM</label>
+                  <input
+                    type="number"
+                    value={editKeyRPM}
+                    onChange={(e) => setEditKeyRPM(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-300">TPM</label>
+                  <input
+                    type="number"
+                    value={editKeyTPM}
+                    onChange={(e) => setEditKeyTPM(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-300">并发上限</label>
+                  <input
+                    type="number"
+                    value={editKeyInf}
+                    onChange={(e) => setEditKeyInf(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingKey(null)}
+                  className="rounded-lg border border-slate-700 px-4 py-2 text-slate-300"
+                >
+                  取消
+                </button>
+                <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white">
+                  保存生效
                 </button>
               </div>
             </form>

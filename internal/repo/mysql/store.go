@@ -62,25 +62,37 @@ func (s *Store) PricingRepo() domain.ModelPricingRepo { return pricingRepoView{s
 
 // --- TenantRepo ---
 
-func (v tenantRepoView) GetByID(ctx context.Context, id uint64) (*domain.Tenant, error) {
-	const q = `SELECT id, name, tier_group, status, total_quota, used_quota, rpm_limit, tpm_limit, max_inflight, created_at, updated_at FROM tenants WHERE id = ?`
+const tenantCols = `id, name, tier_group, status, total_quota, used_quota, rpm_limit, tpm_limit, max_inflight, budget_period, budget_limit_quota, budget_used_quota, budget_period_key, created_at, updated_at`
+
+func scanTenant(row interface{ Scan(...any) error }) (*domain.Tenant, error) {
 	var t domain.Tenant
-	err := v.s.db.QueryRowContext(ctx, q, id).Scan(
+	err := row.Scan(
 		&t.ID, &t.Name, &t.TierGroup, &t.Status, &t.TotalQuota, &t.UsedQuota,
-		&t.RPMLimit, &t.TPMLimit, &t.MaxInflight, &t.CreatedAt, &t.UpdatedAt,
+		&t.RPMLimit, &t.TPMLimit, &t.MaxInflight,
+		&t.BudgetPeriod, &t.BudgetLimitQuota, &t.BudgetUsedQuota, &t.BudgetPeriodKey,
+		&t.CreatedAt, &t.UpdatedAt,
 	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
 	if err != nil {
 		return nil, err
+	}
+	if p := domain.NormalizeBudgetPeriod(t.BudgetPeriod); p != "" {
+		t.BudgetPeriod = p
+	} else {
+		t.BudgetPeriod = domain.BudgetPeriodNone
 	}
 	return &t, nil
 }
 
+func (v tenantRepoView) GetByID(ctx context.Context, id uint64) (*domain.Tenant, error) {
+	t, err := scanTenant(v.s.db.QueryRowContext(ctx, `SELECT `+tenantCols+` FROM tenants WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return t, err
+}
+
 func (v tenantRepoView) List(ctx context.Context) ([]domain.Tenant, error) {
-	const q = `SELECT id, name, tier_group, status, total_quota, used_quota, rpm_limit, tpm_limit, max_inflight, created_at, updated_at FROM tenants ORDER BY id ASC`
-	rows, err := v.s.db.QueryContext(ctx, q)
+	rows, err := v.s.db.QueryContext(ctx, `SELECT `+tenantCols+` FROM tenants ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -88,14 +100,11 @@ func (v tenantRepoView) List(ctx context.Context) ([]domain.Tenant, error) {
 
 	var out []domain.Tenant
 	for rows.Next() {
-		var t domain.Tenant
-		if err := rows.Scan(
-			&t.ID, &t.Name, &t.TierGroup, &t.Status, &t.TotalQuota, &t.UsedQuota,
-			&t.RPMLimit, &t.TPMLimit, &t.MaxInflight, &t.CreatedAt, &t.UpdatedAt,
-		); err != nil {
+		t, err := scanTenant(rows)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, t)
+		out = append(out, *t)
 	}
 	return out, rows.Err()
 }
@@ -116,6 +125,14 @@ func (v tenantRepoView) Create(ctx context.Context, t *domain.Tenant) error {
 	if t.MaxInflight <= 0 {
 		t.MaxInflight = 50
 	}
+	if p := domain.NormalizeBudgetPeriod(t.BudgetPeriod); p != "" {
+		t.BudgetPeriod = p
+	} else {
+		t.BudgetPeriod = domain.BudgetPeriodNone
+	}
+	if t.BudgetLimitQuota < 0 {
+		t.BudgetLimitQuota = 0
+	}
 
 	tx, err := v.s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -124,8 +141,8 @@ func (v tenantRepoView) Create(ctx context.Context, t *domain.Tenant) error {
 	defer func() { _ = tx.Rollback() }()
 
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO tenants (name, tier_group, status, total_quota, used_quota, rpm_limit, tpm_limit, max_inflight) VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
-		t.Name, t.TierGroup, t.Status, t.TotalQuota, t.RPMLimit, t.TPMLimit, t.MaxInflight,
+		`INSERT INTO tenants (name, tier_group, status, total_quota, used_quota, rpm_limit, tpm_limit, max_inflight, budget_period, budget_limit_quota, budget_used_quota, budget_period_key) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 0, '')`,
+		t.Name, t.TierGroup, t.Status, t.TotalQuota, t.RPMLimit, t.TPMLimit, t.MaxInflight, t.BudgetPeriod, t.BudgetLimitQuota,
 	)
 	if err != nil {
 		return err
@@ -156,9 +173,20 @@ func (v tenantRepoView) Create(ctx context.Context, t *domain.Tenant) error {
 }
 
 func (v tenantRepoView) Update(ctx context.Context, t *domain.Tenant) error {
+	period := domain.NormalizeBudgetPeriod(t.BudgetPeriod)
+	if period == "" {
+		period = domain.BudgetPeriodNone
+	}
+	limitQuota := max(int64(0), t.BudgetLimitQuota)
 	res, err := v.s.db.ExecContext(ctx,
-		`UPDATE tenants SET name = ?, tier_group = ?, status = ?, rpm_limit = ?, tpm_limit = ?, max_inflight = ? WHERE id = ?`,
-		t.Name, t.TierGroup, t.Status, t.RPMLimit, t.TPMLimit, t.MaxInflight, t.ID,
+		`UPDATE tenants
+		 SET name = ?, tier_group = ?, status = ?, rpm_limit = ?, tpm_limit = ?, max_inflight = ?,
+		     budget_used_quota = CASE WHEN budget_period <> ? THEN 0 ELSE budget_used_quota END,
+		     budget_period_key = CASE WHEN budget_period <> ? THEN '' ELSE budget_period_key END,
+		     budget_period = ?, budget_limit_quota = ?
+		 WHERE id = ?`,
+		t.Name, t.TierGroup, t.Status, t.RPMLimit, t.TPMLimit, t.MaxInflight,
+		period, period, period, limitQuota, t.ID,
 	)
 	if err != nil {
 		return err
@@ -216,10 +244,16 @@ func scanAPIKey(row interface{ Scan(...any) error }) (*domain.APIKey, error) {
 	err := row.Scan(
 		&k.ID, &k.TenantID, &k.Name, &k.KeyPrefix, &k.KeyHash, &k.Status,
 		&k.QuotaLimit, &k.UsedQuota, &allowedRaw, &k.RPMLimit, &k.TPMLimit,
-		&k.MaxInflight, &exp, &k.CreatedAt, &k.UpdatedAt,
+		&k.MaxInflight, &k.BudgetPeriod, &k.BudgetLimitQuota, &k.BudgetUsedQuota, &k.BudgetPeriodKey,
+		&exp, &k.CreatedAt, &k.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
+	}
+	if p := domain.NormalizeBudgetPeriod(k.BudgetPeriod); p != "" {
+		k.BudgetPeriod = p
+	} else {
+		k.BudgetPeriod = domain.BudgetPeriodNone
 	}
 	if allowedRaw.Valid && strings.TrimSpace(allowedRaw.String) != "" && allowedRaw.String != "null" {
 		_ = json.Unmarshal([]byte(allowedRaw.String), &k.AllowedModels)
@@ -231,7 +265,7 @@ func scanAPIKey(row interface{ Scan(...any) error }) (*domain.APIKey, error) {
 	return &k, nil
 }
 
-const apiKeyCols = `id, tenant_id, name, key_prefix, key_hash, status, quota_limit, used_quota, allowed_models, rpm_limit, tpm_limit, max_inflight, expires_at, created_at, updated_at`
+const apiKeyCols = `id, tenant_id, name, key_prefix, key_hash, status, quota_limit, used_quota, allowed_models, rpm_limit, tpm_limit, max_inflight, budget_period, budget_limit_quota, budget_used_quota, budget_period_key, expires_at, created_at, updated_at`
 
 func (v apiKeyRepoView) GetByID(ctx context.Context, id uint64) (*domain.APIKey, error) {
 	k, err := scanAPIKey(v.s.db.QueryRowContext(ctx, `SELECT `+apiKeyCols+` FROM api_keys WHERE id = ?`, id))
@@ -288,6 +322,14 @@ func (v apiKeyRepoView) Create(ctx context.Context, k *domain.APIKey) error {
 	if k.MaxInflight <= 0 {
 		k.MaxInflight = 20
 	}
+	if p := domain.NormalizeBudgetPeriod(k.BudgetPeriod); p != "" {
+		k.BudgetPeriod = p
+	} else {
+		k.BudgetPeriod = domain.BudgetPeriodNone
+	}
+	if k.BudgetLimitQuota < 0 {
+		k.BudgetLimitQuota = 0
+	}
 	var allowedJSON any
 	if len(k.AllowedModels) > 0 {
 		b, err := json.Marshal(k.AllowedModels)
@@ -297,10 +339,10 @@ func (v apiKeyRepoView) Create(ctx context.Context, k *domain.APIKey) error {
 		allowedJSON = string(b)
 	}
 	res, err := v.s.db.ExecContext(ctx,
-		`INSERT INTO api_keys (tenant_id, name, key_prefix, key_hash, status, quota_limit, used_quota, allowed_models, rpm_limit, tpm_limit, max_inflight, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+		`INSERT INTO api_keys (tenant_id, name, key_prefix, key_hash, status, quota_limit, used_quota, allowed_models, rpm_limit, tpm_limit, max_inflight, budget_period, budget_limit_quota, budget_used_quota, budget_period_key, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 0, '', ?)`,
 		k.TenantID, k.Name, k.KeyPrefix, k.KeyHash, k.Status, k.QuotaLimit,
-		allowedJSON, k.RPMLimit, k.TPMLimit, k.MaxInflight, k.ExpiresAt,
+		allowedJSON, k.RPMLimit, k.TPMLimit, k.MaxInflight, k.BudgetPeriod, k.BudgetLimitQuota, k.ExpiresAt,
 	)
 	if err != nil {
 		return err
@@ -326,9 +368,20 @@ func (v apiKeyRepoView) Update(ctx context.Context, k *domain.APIKey) error {
 		}
 		allowedJSON = string(b)
 	}
+	period := domain.NormalizeBudgetPeriod(k.BudgetPeriod)
+	if period == "" {
+		period = domain.BudgetPeriodNone
+	}
+	limitQuota := max(int64(0), k.BudgetLimitQuota)
 	res, err := v.s.db.ExecContext(ctx,
-		`UPDATE api_keys SET name = ?, status = ?, quota_limit = ?, allowed_models = ?, rpm_limit = ?, tpm_limit = ?, max_inflight = ?, expires_at = ? WHERE id = ?`,
-		k.Name, k.Status, k.QuotaLimit, allowedJSON, k.RPMLimit, k.TPMLimit, k.MaxInflight, k.ExpiresAt, k.ID,
+		`UPDATE api_keys
+		 SET name = ?, status = ?, quota_limit = ?, allowed_models = ?, rpm_limit = ?, tpm_limit = ?, max_inflight = ?,
+		     budget_used_quota = CASE WHEN budget_period <> ? THEN 0 ELSE budget_used_quota END,
+		     budget_period_key = CASE WHEN budget_period <> ? THEN '' ELSE budget_period_key END,
+		     budget_period = ?, budget_limit_quota = ?, expires_at = ?
+		 WHERE id = ?`,
+		k.Name, k.Status, k.QuotaLimit, allowedJSON, k.RPMLimit, k.TPMLimit, k.MaxInflight,
+		period, period, period, limitQuota, k.ExpiresAt, k.ID,
 	)
 	if err != nil {
 		return err
@@ -674,8 +727,13 @@ func (v ledgerRepoView) BatchPersistUsage(ctx context.Context, events []domain.U
 	}
 	defer ledgerStmt.Close()
 
-	tenantDeltas := make(map[uint64]int64)
-	keyDeltas := make(map[uint64]int64)
+	type usageBucketKey struct {
+		id       uint64
+		dayWin   string
+		monthWin string
+	}
+	tenantDeltas := make(map[usageBucketKey]int64)
+	keyDeltas := make(map[usageBucketKey]int64)
 	for _, ev := range events {
 		if ev.CostQuota <= 0 {
 			continue
@@ -696,20 +754,68 @@ func (v ledgerRepoView) BatchPersistUsage(ctx context.Context, events []domain.U
 			return err
 		}
 		if affected > 0 {
-			tenantDeltas[ev.TenantID] += ev.CostQuota
+			dayWin := domain.BudgetWindowKey(domain.BudgetPeriodDaily, createdAt)
+			monthWin := domain.BudgetWindowKey(domain.BudgetPeriodMonthly, createdAt)
+			tenantDeltas[usageBucketKey{id: ev.TenantID, dayWin: dayWin, monthWin: monthWin}] += ev.CostQuota
 			if ev.APIKeyID > 0 {
-				keyDeltas[ev.APIKeyID] += ev.CostQuota
+				keyDeltas[usageBucketKey{id: ev.APIKeyID, dayWin: dayWin, monthWin: monthWin}] += ev.CostQuota
 			}
 		}
 	}
 
-	for tid, delta := range tenantDeltas {
-		if _, err := tx.ExecContext(ctx, `UPDATE tenants SET used_quota = used_quota + ? WHERE id = ?`, delta, tid); err != nil {
+	sortBucketKeys := func(m map[usageBucketKey]int64) []usageBucketKey {
+		keys := make([]usageBucketKey, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].id != keys[j].id {
+				return keys[i].id < keys[j].id
+			}
+			return keys[i].dayWin < keys[j].dayWin
+		})
+		return keys
+	}
+
+	for _, bk := range sortBucketKeys(tenantDeltas) {
+		delta := tenantDeltas[bk]
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE tenants
+			 SET used_quota = used_quota + ?,
+			     budget_used_quota = CASE
+			         WHEN budget_period = 'daily'   THEN IF(budget_period_key = ?, budget_used_quota + ?, ?)
+			         WHEN budget_period = 'monthly' THEN IF(budget_period_key = ?, budget_used_quota + ?, ?)
+			         ELSE 0
+			     END,
+			     budget_period_key = CASE
+			         WHEN budget_period = 'daily'   THEN ?
+			         WHEN budget_period = 'monthly' THEN ?
+			         ELSE ''
+			     END
+			 WHERE id = ?`,
+			delta, bk.dayWin, delta, delta, bk.monthWin, delta, delta, bk.dayWin, bk.monthWin, bk.id,
+		); err != nil {
 			return err
 		}
 	}
-	for kid, delta := range keyDeltas {
-		if _, err := tx.ExecContext(ctx, `UPDATE api_keys SET used_quota = used_quota + ? WHERE id = ?`, delta, kid); err != nil {
+	for _, bk := range sortBucketKeys(keyDeltas) {
+		delta := keyDeltas[bk]
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE api_keys
+			 SET used_quota = used_quota + ?,
+			     budget_used_quota = CASE
+			         WHEN budget_period = 'daily'   THEN IF(budget_period_key = ?, budget_used_quota + ?, ?)
+			         WHEN budget_period = 'monthly' THEN IF(budget_period_key = ?, budget_used_quota + ?, ?)
+			         ELSE 0
+			     END,
+			     budget_period_key = CASE
+			         WHEN budget_period = 'daily'   THEN ?
+			         WHEN budget_period = 'monthly' THEN ?
+			         ELSE ''
+			     END
+			 WHERE id = ?`,
+			delta, bk.dayWin, delta, delta, bk.monthWin, delta, delta, bk.dayWin, bk.monthWin, bk.id,
+		); err != nil {
 			return err
 		}
 	}

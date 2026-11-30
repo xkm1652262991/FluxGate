@@ -24,21 +24,80 @@ const (
 	LedgerEventConsume   int8 = 1
 	LedgerEventGrant     int8 = 2
 	LedgerEventReconcile int8 = 3
+
+	BudgetPeriodNone    = "none"
+	BudgetPeriodDaily   = "daily"
+	BudgetPeriodMonthly = "monthly"
 )
+
+// NormalizeBudgetPeriod canonicalizes budget period strings and returns "" if unsupported.
+func NormalizeBudgetPeriod(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "", BudgetPeriodNone:
+		return BudgetPeriodNone
+	case BudgetPeriodDaily:
+		return BudgetPeriodDaily
+	case BudgetPeriodMonthly:
+		return BudgetPeriodMonthly
+	default:
+		return ""
+	}
+}
+
+// BudgetWindowKey returns the active UTC natural window identifier for period ("YYYYMMDD" or "YYYYMM").
+func BudgetWindowKey(period string, now time.Time) string {
+	utc := now.UTC()
+	switch NormalizeBudgetPeriod(period) {
+	case BudgetPeriodDaily:
+		return utc.Format("20060102")
+	case BudgetPeriodMonthly:
+		return utc.Format("200601")
+	default:
+		return ""
+	}
+}
+
+// NextBudgetResetTime computes when the active periodic budget resets in UTC, or nil when period is "none".
+func NextBudgetResetTime(period string, now time.Time) *time.Time {
+	utc := now.UTC()
+	switch NormalizeBudgetPeriod(period) {
+	case BudgetPeriodDaily:
+		next := time.Date(utc.Year(), utc.Month(), utc.Day()+1, 0, 0, 0, 0, time.UTC)
+		return &next
+	case BudgetPeriodMonthly:
+		next := time.Date(utc.Year(), utc.Month()+1, 1, 0, 0, 0, 0, time.UTC)
+		return &next
+	default:
+		return nil
+	}
+}
+
+// EffectiveBudgetUsed returns storedUsed if storedKey matches now's active window; otherwise 0 (auto-rolled over).
+func EffectiveBudgetUsed(period, storedKey string, storedUsed int64, now time.Time) int64 {
+	win := BudgetWindowKey(period, now)
+	if win == "" || storedKey != win || storedUsed < 0 {
+		return 0
+	}
+	return storedUsed
+}
 
 // Tenant represents an isolated enterprise workspace or department.
 type Tenant struct {
-	ID          uint64    `json:"id"`
-	Name        string    `json:"name"`
-	TierGroup   string    `json:"tier_group"`
-	Status      int8      `json:"status"`
-	TotalQuota  int64     `json:"total_quota"`
-	UsedQuota   int64     `json:"used_quota"`
-	RPMLimit    int       `json:"rpm_limit"`
-	TPMLimit    int       `json:"tpm_limit"`
-	MaxInflight int       `json:"max_inflight"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID               uint64    `json:"id"`
+	Name             string    `json:"name"`
+	TierGroup        string    `json:"tier_group"`
+	Status           int8      `json:"status"`
+	TotalQuota       int64     `json:"total_quota"`
+	UsedQuota        int64     `json:"used_quota"`
+	RPMLimit         int       `json:"rpm_limit"`
+	TPMLimit         int       `json:"tpm_limit"`
+	MaxInflight      int       `json:"max_inflight"`
+	BudgetPeriod     string    `json:"budget_period"`
+	BudgetLimitQuota int64     `json:"budget_limit_quota"`
+	BudgetUsedQuota  int64     `json:"budget_used_quota"`
+	BudgetPeriodKey  string    `json:"budget_period_key,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 // AvailableQuota returns the remaining MySQL-settled quota for the tenant.
@@ -48,21 +107,25 @@ func (t *Tenant) AvailableQuota() int64 {
 
 // APIKey represents a client credential bound to a Tenant.
 type APIKey struct {
-	ID            uint64     `json:"id"`
-	TenantID      uint64     `json:"tenant_id"`
-	Name          string     `json:"name"`
-	KeyPrefix     string     `json:"key_prefix"`
-	KeyHash       string     `json:"-"`
-	Status        int8       `json:"status"`
-	QuotaLimit    int64      `json:"quota_limit"`
-	UsedQuota     int64      `json:"used_quota"`
-	AllowedModels []string   `json:"allowed_models,omitempty"`
-	RPMLimit      int        `json:"rpm_limit"`
-	TPMLimit      int        `json:"tpm_limit"`
-	MaxInflight   int        `json:"max_inflight"`
-	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
+	ID               uint64     `json:"id"`
+	TenantID         uint64     `json:"tenant_id"`
+	Name             string     `json:"name"`
+	KeyPrefix        string     `json:"key_prefix"`
+	KeyHash          string     `json:"-"`
+	Status           int8       `json:"status"`
+	QuotaLimit       int64      `json:"quota_limit"`
+	UsedQuota        int64      `json:"used_quota"`
+	AllowedModels    []string   `json:"allowed_models,omitempty"`
+	RPMLimit         int        `json:"rpm_limit"`
+	TPMLimit         int        `json:"tpm_limit"`
+	MaxInflight      int        `json:"max_inflight"`
+	BudgetPeriod     string     `json:"budget_period"`
+	BudgetLimitQuota int64      `json:"budget_limit_quota"`
+	BudgetUsedQuota  int64      `json:"budget_used_quota"`
+	BudgetPeriodKey  string     `json:"budget_period_key,omitempty"`
+	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
 // IsUnlimited returns true when the key shares the parent tenant quota pool without a sub-cap.

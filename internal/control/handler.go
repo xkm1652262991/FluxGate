@@ -141,8 +141,11 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 type tenantView struct {
 	domain.Tenant
-	RuntimeAvailable *int64 `json:"runtime_available,omitempty"`
-	RuntimeFrozen    *int64 `json:"runtime_frozen,omitempty"`
+	RuntimeAvailable    *int64     `json:"runtime_available,omitempty"`
+	RuntimeFrozen       *int64     `json:"runtime_frozen,omitempty"`
+	RuntimeBudgetUsed   *int64     `json:"runtime_budget_used,omitempty"`
+	RuntimeBudgetFrozen *int64     `json:"runtime_budget_frozen,omitempty"`
+	BudgetResetAt       *time.Time `json:"budget_reset_at,omitempty"`
 }
 
 func (h *Handler) handleListTenants(w http.ResponseWriter, r *http.Request) {
@@ -151,13 +154,29 @@ func (h *Handler) handleListTenants(w http.ResponseWriter, r *http.Request) {
 		writeRepoError(w, err)
 		return
 	}
+	now := time.Now().UTC()
 	views := make([]tenantView, 0, len(items))
 	for _, t := range items {
-		tv := tenantView{Tenant: t}
+		if p := domain.NormalizeBudgetPeriod(t.BudgetPeriod); p != "" {
+			t.BudgetPeriod = p
+		} else {
+			t.BudgetPeriod = domain.BudgetPeriodNone
+		}
+		t.BudgetUsedQuota = domain.EffectiveBudgetUsed(t.BudgetPeriod, t.BudgetPeriodKey, t.BudgetUsedQuota, now)
+		tv := tenantView{
+			Tenant:        t,
+			BudgetResetAt: domain.NextBudgetResetTime(t.BudgetPeriod, now),
+		}
 		if h.quotaMgr != nil {
 			if avail, frozen, ok, qErr := h.quotaMgr.GetTenantRuntimeQuota(r.Context(), t.ID); qErr == nil && ok {
 				tv.RuntimeAvailable = &avail
 				tv.RuntimeFrozen = &frozen
+			}
+			bUsed, bFrozen, resetAt := h.quotaMgr.GetTenantRuntimeBudget(r.Context(), &t)
+			if resetAt != nil {
+				tv.RuntimeBudgetUsed = &bUsed
+				tv.RuntimeBudgetFrozen = &bFrozen
+				tv.BudgetResetAt = resetAt
 			}
 		}
 		views = append(views, tv)
@@ -167,12 +186,14 @@ func (h *Handler) handleListTenants(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Name        string `json:"name"`
-		TierGroup   string `json:"tier_group"`
-		TotalQuota  int64  `json:"total_quota"`
-		RPMLimit    int    `json:"rpm_limit"`
-		TPMLimit    int    `json:"tpm_limit"`
-		MaxInflight int    `json:"max_inflight"`
+		Name             string `json:"name"`
+		TierGroup        string `json:"tier_group"`
+		TotalQuota       int64  `json:"total_quota"`
+		RPMLimit         int    `json:"rpm_limit"`
+		TPMLimit         int    `json:"tpm_limit"`
+		MaxInflight      int    `json:"max_inflight"`
+		BudgetPeriod     string `json:"budget_period"`
+		BudgetLimitQuota int64  `json:"budget_limit_quota"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
@@ -182,14 +203,21 @@ func (h *Handler) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 		domain.ErrInvalidRequest("tenant name is required", nil).WriteJSON(w)
 		return
 	}
+	period := domain.NormalizeBudgetPeriod(body.BudgetPeriod)
+	if period == "" {
+		domain.ErrInvalidRequest("invalid budget_period (must be none, daily, or monthly)", nil).WriteJSON(w)
+		return
+	}
 	t := &domain.Tenant{
-		Name:        strings.TrimSpace(body.Name),
-		TierGroup:   strings.TrimSpace(body.TierGroup),
-		Status:      domain.TenantStatusEnabled,
-		TotalQuota:  body.TotalQuota,
-		RPMLimit:    body.RPMLimit,
-		TPMLimit:    body.TPMLimit,
-		MaxInflight: body.MaxInflight,
+		Name:             strings.TrimSpace(body.Name),
+		TierGroup:        strings.TrimSpace(body.TierGroup),
+		Status:           domain.TenantStatusEnabled,
+		TotalQuota:       body.TotalQuota,
+		RPMLimit:         body.RPMLimit,
+		TPMLimit:         body.TPMLimit,
+		MaxInflight:      body.MaxInflight,
+		BudgetPeriod:     period,
+		BudgetLimitQuota: max(int64(0), body.BudgetLimitQuota),
 	}
 	if err := h.tenantRepo.Create(r.Context(), t); err != nil {
 		writeRepoError(w, err)
@@ -214,12 +242,14 @@ func (h *Handler) handleUpdateTenant(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body struct {
-		Name        *string `json:"name"`
-		TierGroup   *string `json:"tier_group"`
-		Status      *int8   `json:"status"`
-		RPMLimit    *int    `json:"rpm_limit"`
-		TPMLimit    *int    `json:"tpm_limit"`
-		MaxInflight *int    `json:"max_inflight"`
+		Name             *string `json:"name"`
+		TierGroup        *string `json:"tier_group"`
+		Status           *int8   `json:"status"`
+		RPMLimit         *int    `json:"rpm_limit"`
+		TPMLimit         *int    `json:"tpm_limit"`
+		MaxInflight      *int    `json:"max_inflight"`
+		BudgetPeriod     *string `json:"budget_period"`
+		BudgetLimitQuota *int64  `json:"budget_limit_quota"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
@@ -243,10 +273,28 @@ func (h *Handler) handleUpdateTenant(w http.ResponseWriter, r *http.Request) {
 	if body.MaxInflight != nil && *body.MaxInflight > 0 {
 		existing.MaxInflight = *body.MaxInflight
 	}
+	if body.BudgetPeriod != nil {
+		period := domain.NormalizeBudgetPeriod(*body.BudgetPeriod)
+		if period == "" {
+			domain.ErrInvalidRequest("invalid budget_period (must be none, daily, or monthly)", nil).WriteJSON(w)
+			return
+		}
+		if existing.BudgetPeriod != period {
+			existing.BudgetPeriod = period
+			existing.BudgetUsedQuota = 0
+			existing.BudgetPeriodKey = ""
+		}
+	}
+	if body.BudgetLimitQuota != nil {
+		existing.BudgetLimitQuota = max(int64(0), *body.BudgetLimitQuota)
+	}
 
 	if err := h.tenantRepo.Update(r.Context(), existing); err != nil {
 		writeRepoError(w, err)
 		return
+	}
+	if h.quotaMgr != nil {
+		_ = h.quotaMgr.SyncTenantBudget(r.Context(), existing)
 	}
 	h.cache.InvalidateTenant(r.Context(), existing.ID)
 	writeJSON(w, http.StatusOK, existing)
@@ -291,6 +339,13 @@ func (h *Handler) handleGrantTenantQuota(w http.ResponseWriter, r *http.Request)
 
 // --- API Keys ---
 
+type apiKeyView struct {
+	domain.APIKey
+	RuntimeBudgetUsed   *int64     `json:"runtime_budget_used,omitempty"`
+	RuntimeBudgetFrozen *int64     `json:"runtime_budget_frozen,omitempty"`
+	BudgetResetAt       *time.Time `json:"budget_reset_at,omitempty"`
+}
+
 func (h *Handler) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {
 	var tenantID uint64
 	if raw := strings.TrimSpace(r.URL.Query().Get("tenant_id")); raw != "" {
@@ -306,19 +361,44 @@ func (h *Handler) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {
 		writeRepoError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	now := time.Now().UTC()
+	views := make([]apiKeyView, 0, len(items))
+	for _, k := range items {
+		if p := domain.NormalizeBudgetPeriod(k.BudgetPeriod); p != "" {
+			k.BudgetPeriod = p
+		} else {
+			k.BudgetPeriod = domain.BudgetPeriodNone
+		}
+		k.BudgetUsedQuota = domain.EffectiveBudgetUsed(k.BudgetPeriod, k.BudgetPeriodKey, k.BudgetUsedQuota, now)
+		kv := apiKeyView{
+			APIKey:        k,
+			BudgetResetAt: domain.NextBudgetResetTime(k.BudgetPeriod, now),
+		}
+		if h.quotaMgr != nil {
+			bUsed, bFrozen, resetAt := h.quotaMgr.GetAPIKeyRuntimeBudget(r.Context(), &k)
+			if resetAt != nil {
+				kv.RuntimeBudgetUsed = &bUsed
+				kv.RuntimeBudgetFrozen = &bFrozen
+				kv.BudgetResetAt = resetAt
+			}
+		}
+		views = append(views, kv)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": views})
 }
 
 func (h *Handler) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		TenantID      uint64     `json:"tenant_id"`
-		Name          string     `json:"name"`
-		QuotaLimit    *int64     `json:"quota_limit"`
-		AllowedModels []string   `json:"allowed_models"`
-		RPMLimit      int        `json:"rpm_limit"`
-		TPMLimit      int        `json:"tpm_limit"`
-		MaxInflight   int        `json:"max_inflight"`
-		ExpiresAt     *time.Time `json:"expires_at"`
+		TenantID         uint64     `json:"tenant_id"`
+		Name             string     `json:"name"`
+		QuotaLimit       *int64     `json:"quota_limit"`
+		AllowedModels    []string   `json:"allowed_models"`
+		RPMLimit         int        `json:"rpm_limit"`
+		TPMLimit         int        `json:"tpm_limit"`
+		MaxInflight      int        `json:"max_inflight"`
+		BudgetPeriod     string     `json:"budget_period"`
+		BudgetLimitQuota int64      `json:"budget_limit_quota"`
+		ExpiresAt        *time.Time `json:"expires_at"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
@@ -326,6 +406,11 @@ func (h *Handler) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.TenantID == 0 || strings.TrimSpace(body.Name) == "" {
 		domain.ErrInvalidRequest("tenant_id and name are required", nil).WriteJSON(w)
+		return
+	}
+	period := domain.NormalizeBudgetPeriod(body.BudgetPeriod)
+	if period == "" {
+		domain.ErrInvalidRequest("invalid budget_period (must be none, daily, or monthly)", nil).WriteJSON(w)
 		return
 	}
 
@@ -340,17 +425,19 @@ func (h *Handler) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		quotaLimit = *body.QuotaLimit
 	}
 	k := &domain.APIKey{
-		TenantID:      body.TenantID,
-		Name:          strings.TrimSpace(body.Name),
-		KeyPrefix:     prefix,
-		KeyHash:       keyHash,
-		Status:        domain.APIKeyStatusEnabled,
-		QuotaLimit:    quotaLimit,
-		AllowedModels: body.AllowedModels,
-		RPMLimit:      body.RPMLimit,
-		TPMLimit:      body.TPMLimit,
-		MaxInflight:   body.MaxInflight,
-		ExpiresAt:     body.ExpiresAt,
+		TenantID:         body.TenantID,
+		Name:             strings.TrimSpace(body.Name),
+		KeyPrefix:        prefix,
+		KeyHash:          keyHash,
+		Status:           domain.APIKeyStatusEnabled,
+		QuotaLimit:       quotaLimit,
+		AllowedModels:    body.AllowedModels,
+		RPMLimit:         body.RPMLimit,
+		TPMLimit:         body.TPMLimit,
+		MaxInflight:      body.MaxInflight,
+		BudgetPeriod:     period,
+		BudgetLimitQuota: max(int64(0), body.BudgetLimitQuota),
+		ExpiresAt:        body.ExpiresAt,
 	}
 	if err := h.apiKeyRepo.Create(r.Context(), k); err != nil {
 		writeRepoError(w, err)
@@ -379,14 +466,16 @@ func (h *Handler) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body struct {
-		Name          *string    `json:"name"`
-		Status        *int8      `json:"status"`
-		QuotaLimit    *int64     `json:"quota_limit"`
-		AllowedModels []string   `json:"allowed_models"`
-		RPMLimit      *int       `json:"rpm_limit"`
-		TPMLimit      *int       `json:"tpm_limit"`
-		MaxInflight   *int       `json:"max_inflight"`
-		ExpiresAt     *time.Time `json:"expires_at"`
+		Name             *string    `json:"name"`
+		Status           *int8      `json:"status"`
+		QuotaLimit       *int64     `json:"quota_limit"`
+		AllowedModels    []string   `json:"allowed_models"`
+		RPMLimit         *int       `json:"rpm_limit"`
+		TPMLimit         *int       `json:"tpm_limit"`
+		MaxInflight      *int       `json:"max_inflight"`
+		BudgetPeriod     *string    `json:"budget_period"`
+		BudgetLimitQuota *int64     `json:"budget_limit_quota"`
+		ExpiresAt        *time.Time `json:"expires_at"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
@@ -412,6 +501,21 @@ func (h *Handler) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.MaxInflight != nil && *body.MaxInflight > 0 {
 		existing.MaxInflight = *body.MaxInflight
+	}
+	if body.BudgetPeriod != nil {
+		period := domain.NormalizeBudgetPeriod(*body.BudgetPeriod)
+		if period == "" {
+			domain.ErrInvalidRequest("invalid budget_period (must be none, daily, or monthly)", nil).WriteJSON(w)
+			return
+		}
+		if existing.BudgetPeriod != period {
+			existing.BudgetPeriod = period
+			existing.BudgetUsedQuota = 0
+			existing.BudgetPeriodKey = ""
+		}
+	}
+	if body.BudgetLimitQuota != nil {
+		existing.BudgetLimitQuota = max(int64(0), *body.BudgetLimitQuota)
 	}
 	if body.ExpiresAt != nil {
 		existing.ExpiresAt = body.ExpiresAt
