@@ -8,7 +8,7 @@ FluxGate addresses key architectural bottlenecks observed in naive proxy gateway
 - **Multi-dimensional distributed rate limiting** (In-flight SSE stream cap, $O(1)$ weighted sliding-window RPM, delayed-refill TPM).
 - **Partition-ordered Kafka billing pipeline** with local disk WAL fallback and idempotent batch MySQL persistence.
 
-See [`docs/tech-spec.md`](docs/tech-spec.md) for the complete architecture specification.
+See [`docs/platform-design.md`](docs/platform-design.md) for the iterative master architecture & product design document, and [`docs/tech-spec.md`](docs/tech-spec.md) for low-level Redis Lua contracts.
 
 ## Repository Layout
 
@@ -20,9 +20,13 @@ FluxGate/
 │   ├── mock-upstream/   # Programmable SSE & chaos target server
 │   └── bench-suite/     # Pure-Go load & chaos verification runner (Experiments A1/A2/B/C)
 ├── docs/
-│   ├── tech-spec.md         # Architecture & Redis Lua contract specification
-│   ├── benchmark-report.md  # Measured benchmark & chaos recovery report
-│   └── interview-guide.md   # Resume bullets & technical defense guide
+│   ├── platform-design.md          # Master enterprise architecture & iterative design baseline
+│   ├── tech-spec.md                # Low-level architecture & Redis Lua contract specification
+│   ├── stage7-dev-guide.md         # Stage 7 reliability, observability & multimodal guide
+│   ├── stage8-multicloud-models.md # Stage 8 multi-cloud & model catalog design
+│   ├── roadmap-todo.md             # Deferred enhancements & architecture extension hooks
+│   ├── benchmark-report.md         # Measured benchmark & chaos recovery report
+│   └── interview-guide.md          # Resume bullets & technical defense guide
 ├── internal/
 │   ├── config/          # YAML + environment configuration loader
 │   ├── domain/          # Core entities, OpenAI error envelope, subsystem contracts
