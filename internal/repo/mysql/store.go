@@ -248,16 +248,20 @@ func (v tenantRepoView) GrantQuota(ctx context.Context, tenantID uint64, request
 
 func scanAPIKey(row interface{ Scan(...any) error }) (*domain.APIKey, error) {
 	var k domain.APIKey
-	var allowedRaw sql.NullString
+	var cipherRaw, allowedRaw sql.NullString
 	var exp sql.NullTime
 	err := row.Scan(
-		&k.ID, &k.TenantID, &k.Name, &k.KeyPrefix, &k.KeyHash, &k.Status,
+		&k.ID, &k.TenantID, &k.Name, &k.KeyPrefix, &k.KeyHash, &cipherRaw, &k.Status,
 		&k.QuotaLimit, &k.UsedQuota, &allowedRaw, &k.RPMLimit, &k.TPMLimit,
 		&k.MaxInflight, &k.BudgetPeriod, &k.BudgetLimitQuota, &k.BudgetUsedQuota, &k.BudgetPeriodKey,
 		&exp, &k.CreatedAt, &k.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
+	}
+	if cipherRaw.Valid {
+		k.KeyCipher = strings.TrimSpace(cipherRaw.String)
+		k.CanReveal = k.KeyCipher != ""
 	}
 	if p := domain.NormalizeBudgetPeriod(k.BudgetPeriod); p != "" {
 		k.BudgetPeriod = p
@@ -274,7 +278,7 @@ func scanAPIKey(row interface{ Scan(...any) error }) (*domain.APIKey, error) {
 	return &k, nil
 }
 
-const apiKeyCols = `id, tenant_id, name, key_prefix, key_hash, status, quota_limit, used_quota, allowed_models, rpm_limit, tpm_limit, max_inflight, budget_period, budget_limit_quota, budget_used_quota, budget_period_key, expires_at, created_at, updated_at`
+const apiKeyCols = `id, tenant_id, name, key_prefix, key_hash, key_cipher, status, quota_limit, used_quota, allowed_models, rpm_limit, tpm_limit, max_inflight, budget_period, budget_limit_quota, budget_used_quota, budget_period_key, expires_at, created_at, updated_at`
 
 func (v apiKeyRepoView) GetByID(ctx context.Context, id uint64) (*domain.APIKey, error) {
 	k, err := scanAPIKey(v.s.db.QueryRowContext(ctx, `SELECT `+apiKeyCols+` FROM api_keys WHERE id = ?`, id))
@@ -347,10 +351,14 @@ func (v apiKeyRepoView) Create(ctx context.Context, k *domain.APIKey) error {
 		}
 		allowedJSON = string(b)
 	}
+	var keyCipher any
+	if strings.TrimSpace(k.KeyCipher) != "" {
+		keyCipher = strings.TrimSpace(k.KeyCipher)
+	}
 	res, err := v.s.db.ExecContext(ctx,
-		`INSERT INTO api_keys (tenant_id, name, key_prefix, key_hash, status, quota_limit, used_quota, allowed_models, rpm_limit, tpm_limit, max_inflight, budget_period, budget_limit_quota, budget_used_quota, budget_period_key, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 0, '', ?)`,
-		k.TenantID, k.Name, k.KeyPrefix, k.KeyHash, k.Status, k.QuotaLimit,
+		`INSERT INTO api_keys (tenant_id, name, key_prefix, key_hash, key_cipher, status, quota_limit, used_quota, allowed_models, rpm_limit, tpm_limit, max_inflight, budget_period, budget_limit_quota, budget_used_quota, budget_period_key, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 0, '', ?)`,
+		k.TenantID, k.Name, k.KeyPrefix, k.KeyHash, keyCipher, k.Status, k.QuotaLimit,
 		allowedJSON, k.RPMLimit, k.TPMLimit, k.MaxInflight, k.BudgetPeriod, k.BudgetLimitQuota, k.ExpiresAt,
 	)
 	if err != nil {
@@ -382,14 +390,18 @@ func (v apiKeyRepoView) Update(ctx context.Context, k *domain.APIKey) error {
 		period = domain.BudgetPeriodNone
 	}
 	limitQuota := max(int64(0), k.BudgetLimitQuota)
+	var keyCipher any
+	if strings.TrimSpace(k.KeyCipher) != "" {
+		keyCipher = strings.TrimSpace(k.KeyCipher)
+	}
 	res, err := v.s.db.ExecContext(ctx,
 		`UPDATE api_keys
-		 SET name = ?, status = ?, quota_limit = ?, allowed_models = ?, rpm_limit = ?, tpm_limit = ?, max_inflight = ?,
+		 SET name = ?, key_prefix = ?, key_hash = ?, key_cipher = ?, status = ?, quota_limit = ?, allowed_models = ?, rpm_limit = ?, tpm_limit = ?, max_inflight = ?,
 		     budget_used_quota = CASE WHEN budget_period <> ? THEN 0 ELSE budget_used_quota END,
 		     budget_period_key = CASE WHEN budget_period <> ? THEN '' ELSE budget_period_key END,
 		     budget_period = ?, budget_limit_quota = ?, expires_at = ?
 		 WHERE id = ?`,
-		k.Name, k.Status, k.QuotaLimit, allowedJSON, k.RPMLimit, k.TPMLimit, k.MaxInflight,
+		k.Name, k.KeyPrefix, k.KeyHash, keyCipher, k.Status, k.QuotaLimit, allowedJSON, k.RPMLimit, k.TPMLimit, k.MaxInflight,
 		period, period, period, limitQuota, k.ExpiresAt, k.ID,
 	)
 	if err != nil {

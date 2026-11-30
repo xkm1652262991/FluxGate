@@ -5,11 +5,15 @@ import Link from "next/link";
 import {
   Activity,
   ArrowRight,
+  Check,
   CheckCircle2,
   Cloud,
   Coins,
+  Copy,
   DownloadCloud,
   ExternalLink,
+  Eye,
+  EyeOff,
   Layers,
   Pause,
   Play,
@@ -31,10 +35,12 @@ import {
   listChannels,
   listModelPricings,
   resetChannelBreaker,
+  revealChannelKey,
   testChannel,
   updateChannel,
   upsertModelPricing,
 } from "@/lib/api";
+import { copyToClipboard } from "@/lib/clipboard";
 import { formatMicroQuota } from "@/lib/format";
 import type {
   Channel,
@@ -66,6 +72,7 @@ interface ChannelModalState {
   provider_type: string;
   base_url: string;
   api_key: string;
+  apiKeyTouched: boolean;
   modelsText: string;
   mappingRows: MappingRow[];
   tierGroupsText: string;
@@ -83,6 +90,7 @@ const EMPTY_MODAL: ChannelModalState = {
   provider_type: "openai",
   base_url: LOCAL_MOCK_URL,
   api_key: "",
+  apiKeyTouched: false,
   modelsText: "gpt-4o, gpt-4o-mini",
   mappingRows: [],
   tierGroupsText: "default, vip, enterprise",
@@ -138,6 +146,11 @@ export default function ChannelsPage() {
   const [testResults, setTestResults] = useState<Record<number, ChannelTestResult>>({});
   const [discoverModal, setDiscoverModal] = useState<ChannelModelsDiscoverResult | null>(null);
   const [discoverLoadingId, setDiscoverLoadingId] = useState<number | null>(null);
+  const [copiedChannelId, setCopiedChannelId] = useState<number | null>(null);
+  const [copyNotice, setCopyNotice] = useState("");
+  const [modalShowKey, setModalShowKey] = useState(false);
+  const [modalKeyCopied, setModalKeyCopied] = useState(false);
+  const [modalKeyLoading, setModalKeyLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
@@ -219,7 +232,7 @@ export default function ChannelsPage() {
           api_version: modal.api_version.trim(),
           provider_type: modal.provider_type,
           base_url: modal.base_url.trim(),
-          ...(modal.api_key.trim() ? { api_key: modal.api_key.trim() } : {}),
+          ...(modal.apiKeyTouched && modal.api_key.trim() ? { api_key: modal.api_key.trim() } : {}),
           models,
           model_mapping: modelMapping,
           tier_groups: tierGroups,
@@ -228,6 +241,7 @@ export default function ChannelsPage() {
         });
       }
       setModal(EMPTY_MODAL);
+      setModalShowKey(false);
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存渠道失败");
@@ -270,6 +284,64 @@ export default function ChannelsPage() {
     } finally {
       setTestingId(null);
     }
+  };
+
+  const handleCopyChannelKey = async (ch: Channel) => {
+    setError("");
+    try {
+      const res = await revealChannelKey(ch.id);
+      if (!res.api_key) {
+        setCopyNotice(`渠道 #${ch.id} (${ch.name}) 未配置上游密钥`);
+        setTimeout(() => setCopyNotice(""), 2500);
+        return;
+      }
+      const ok = await copyToClipboard(res.api_key);
+      if (!ok) {
+        setError("浏览器拒绝写入剪贴板，请点「编辑」后点击眼睛图标查看并手动复制");
+        return;
+      }
+      setCopiedChannelId(ch.id);
+      setCopyNotice(`已复制渠道 #${ch.id} (${ch.name}) 上游密钥 (${res.masked_key})`);
+      setTimeout(() => setCopiedChannelId((cur) => (cur === ch.id ? null : cur)), 1800);
+      setTimeout(() => setCopyNotice(""), 2800);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `解密复制渠道 #${ch.id} 密钥失败`);
+    }
+  };
+
+  const handleModalRevealOrCopy = async (copyAfter: boolean) => {
+    setError("");
+    let secret = modal.api_key;
+    if (!secret && modal.editingId !== null) {
+      setModalKeyLoading(true);
+      try {
+        const res = await revealChannelKey(modal.editingId);
+        secret = res.api_key || "";
+        if (secret) {
+          setModal((prev) => ({ ...prev, api_key: secret }));
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "解密原密钥失败");
+        setModalKeyLoading(false);
+        return;
+      } finally {
+        setModalKeyLoading(false);
+      }
+    }
+    if (copyAfter) {
+      if (!secret) {
+        setCopyNotice("当前未设置上游密钥");
+        setTimeout(() => setCopyNotice(""), 2000);
+        return;
+      }
+      const ok = await copyToClipboard(secret);
+      if (ok) {
+        setModalKeyCopied(true);
+        setTimeout(() => setModalKeyCopied(false), 1800);
+      }
+      return;
+    }
+    setModalShowKey((v) => !v);
   };
 
   const handleOpenDiscover = async (ch: Channel) => {
@@ -475,6 +547,11 @@ export default function ChannelsPage() {
             {error}
           </div>
         )}
+        {copyNotice && (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300">
+            {copyNotice}
+          </div>
+        )}
 
         {activeTab === "channels" ? (
           <>
@@ -625,6 +702,19 @@ export default function ChannelsPage() {
                               </button>
                               <button
                                 type="button"
+                                onClick={() => void handleCopyChannelKey(ch)}
+                                title="解密并复制该渠道的上游 API 密钥"
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-700"
+                              >
+                                {copiedChannelId === ch.id ? (
+                                  <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                                ) : (
+                                  <Copy className="h-3 w-3" />
+                                )}
+                                {copiedChannelId === ch.id ? "已复制" : "复制密钥"}
+                              </button>
+                              <button
+                                type="button"
                                 onClick={() => void handleResetBreaker(ch.id)}
                                 title="复位熔断器"
                                 className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-700"
@@ -641,7 +731,9 @@ export default function ChannelsPage() {
                               </button>
                               <button
                                 type="button"
-                                onClick={() =>
+                                onClick={() => {
+                                  setModalShowKey(false);
+                                  setModalKeyCopied(false);
                                   setModal({
                                     open: true,
                                     editingId: ch.id,
@@ -652,13 +744,14 @@ export default function ChannelsPage() {
                                     provider_type: ch.provider_type,
                                     base_url: ch.base_url,
                                     api_key: "",
+                                    apiKeyTouched: false,
                                     modelsText: ch.models.join(", "),
                                     mappingRows: mapRecordToRows(ch.model_mapping),
                                     tierGroupsText: (ch.tier_groups || ["default"]).join(", "),
                                     priority: ch.priority,
                                     weight: ch.weight,
-                                  })
-                                }
+                                  });
+                                }}
                                 className="rounded border border-slate-200 px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                               >
                                 编辑
@@ -901,15 +994,37 @@ export default function ChannelsPage() {
               </div>
 
               <div>
-                <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  上游访问密钥 {modal.editingId ? "（留空则保持原加密密钥不变）" : "（AES-256-GCM 落库加密）"}
-                </label>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="font-medium text-slate-700 dark:text-slate-300">
+                    上游访问密钥 {modal.editingId ? "（留空则保持原加密密钥不变）" : "（AES-256-GCM 落库加密）"}
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={modalKeyLoading}
+                      onClick={() => void handleModalRevealOrCopy(false)}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                    >
+                      {modalShowKey ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                      {modalKeyLoading ? "解密中..." : modalShowKey ? "隐藏密钥" : "显示原密钥"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={modalKeyLoading}
+                      onClick={() => void handleModalRevealOrCopy(true)}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 hover:underline dark:text-emerald-400"
+                    >
+                      {modalKeyCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      {modalKeyCopied ? "已复制" : "复制密钥"}
+                    </button>
+                  </div>
+                </div>
                 <input
-                  type="password"
+                  type={modalShowKey ? "text" : "password"}
                   value={modal.api_key}
-                  onChange={(e) => setModal({ ...modal, api_key: e.target.value })}
+                  onChange={(e) => setModal({ ...modal, api_key: e.target.value, apiKeyTouched: true })}
                   placeholder={modal.provider_type === "azure_openai" ? "Azure api-key（演示可留空或填 sk-azure）" : "sk-..."}
-                  className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-100"
+                  className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 font-mono text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-100"
                 />
               </div>
 

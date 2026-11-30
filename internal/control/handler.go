@@ -91,6 +91,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/api-keys", h.withAdminAuth(h.handleCreateAPIKey))
 	mux.HandleFunc("PATCH /api/admin/api-keys/{id}", h.withAdminAuth(h.handleUpdateAPIKey))
 	mux.HandleFunc("DELETE /api/admin/api-keys/{id}", h.withAdminAuth(h.handleDeleteAPIKey))
+	mux.HandleFunc("POST /api/admin/api-keys/{id}/reveal", h.withAdminAuth(h.handleRevealAPIKey))
+	mux.HandleFunc("POST /api/admin/api-keys/{id}/rotate", h.withAdminAuth(h.handleRotateAPIKey))
 
 	mux.HandleFunc("GET /api/admin/channels", h.withAdminAuth(h.handleListChannels))
 	mux.HandleFunc("GET /api/admin/channels/runtime-stats", h.withAdminAuth(h.handleChannelRuntimeStats))
@@ -98,6 +100,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/admin/channels/{id}", h.withAdminAuth(h.handleUpdateChannel))
 	mux.HandleFunc("DELETE /api/admin/channels/{id}", h.withAdminAuth(h.handleDeleteChannel))
 	mux.HandleFunc("POST /api/admin/channels/{id}/reset-breaker", h.withAdminAuth(h.handleResetChannelBreaker))
+	mux.HandleFunc("POST /api/admin/channels/{id}/reveal-key", h.withAdminAuth(h.handleRevealChannelKey))
 	mux.HandleFunc("POST /api/admin/channels/{id}/test", h.withAdminAuth(h.handleTestChannel))
 	mux.HandleFunc("POST /api/admin/channels/{id}/fetch-models", h.withAdminAuth(h.handleFetchChannelModels))
 
@@ -442,6 +445,11 @@ func (h *Handler) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		domain.ErrUpstreamFailure("failed to generate API key", err).WriteJSON(w)
 		return
 	}
+	keyCipher, err := crypto.EncryptAESGCM(rawKey, h.aesKey)
+	if err != nil {
+		domain.ErrUpstreamFailure("failed to encrypt API key", err).WriteJSON(w)
+		return
+	}
 
 	quotaLimit := int64(-1)
 	if body.QuotaLimit != nil {
@@ -452,6 +460,8 @@ func (h *Handler) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		Name:             strings.TrimSpace(body.Name),
 		KeyPrefix:        prefix,
 		KeyHash:          keyHash,
+		KeyCipher:        keyCipher,
+		CanReveal:        true,
 		Status:           domain.APIKeyStatusEnabled,
 		QuotaLimit:       quotaLimit,
 		AllowedModels:    body.AllowedModels,

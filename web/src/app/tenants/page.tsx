@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { CalendarClock, Check, Coins, Copy, KeyRound, Plus, SlidersHorizontal, TerminalSquare, Trash2, X } from "lucide-react";
+import { CalendarClock, Check, Coins, Copy, Eye, EyeOff, KeyRound, Plus, RotateCcw, SlidersHorizontal, TerminalSquare, Trash2, X } from "lucide-react";
 
 import { AppShell } from "@/components/AppShell";
 import {
@@ -14,10 +14,13 @@ import {
   listLedgerEntries,
   listTenants,
   listUsageLogs,
+  revealAPIKey,
+  rotateAPIKey,
   setSavedPlaygroundKey,
   updateAPIKey,
   updateTenant,
 } from "@/lib/api";
+import { copyToClipboard } from "@/lib/clipboard";
 import {
   MICRO_QUOTA_PER_USD,
   formatDateTime,
@@ -45,6 +48,10 @@ export default function TenantsPage() {
 
   const [revealedKey, setRevealedKey] = useState<string>("");
   const [copied, setCopied] = useState(false);
+  const [copiedKeyId, setCopiedKeyId] = useState<number | null>(null);
+  const [revealedMap, setRevealedMap] = useState<Record<number, string>>({});
+  const [busyKeyId, setBusyKeyId] = useState<number | null>(null);
+  const [keyNotice, setKeyNotice] = useState("");
   const [error, setError] = useState("");
 
   // Create tenant modal
@@ -216,12 +223,103 @@ export default function TenantsPage() {
           keyBudgetPeriod === "none" ? 0 : Math.max(0, Math.round(keyBudgetUSD * MICRO_QUOTA_PER_USD)),
       });
       setRevealedKey(res.raw_key);
+      setRevealedMap((prev) => ({ ...prev, [res.api_key.id]: res.raw_key }));
       setSavedPlaygroundKey(res.raw_key);
       setShowNewKey(false);
       setKeyBudgetPeriod("none");
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "签发 API 密钥失败");
+    }
+  };
+
+  const handleCopyAPIKey = async (k: APIKey) => {
+    setError("");
+    setBusyKeyId(k.id);
+    try {
+      let raw = revealedMap[k.id];
+      if (!raw) {
+        const res = await revealAPIKey(k.id);
+        raw = res.raw_key;
+        setRevealedMap((prev) => ({ ...prev, [k.id]: raw }));
+      }
+      const ok = await copyToClipboard(raw);
+      if (!ok) {
+        setRevealedKey(raw);
+        setKeyNotice(`已在上方展示密钥「${k.name}」，请手动复制`);
+        return;
+      }
+      setCopiedKeyId(k.id);
+      setKeyNotice(`已复制客户端密钥「${k.name}」(${k.key_prefix}••••)`);
+      setTimeout(() => setCopiedKeyId((cur) => (cur === k.id ? null : cur)), 1800);
+      setTimeout(() => setKeyNotice(""), 2800);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "获取并复制密钥失败");
+    } finally {
+      setBusyKeyId(null);
+    }
+  };
+
+  const handleToggleRevealAPIKey = async (k: APIKey) => {
+    setError("");
+    if (revealedMap[k.id]) {
+      setRevealedMap((prev) => {
+        const next = { ...prev };
+        delete next[k.id];
+        return next;
+      });
+      return;
+    }
+    setBusyKeyId(k.id);
+    try {
+      const res = await revealAPIKey(k.id);
+      setRevealedMap((prev) => ({ ...prev, [k.id]: res.raw_key }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "解密查看密钥失败");
+    } finally {
+      setBusyKeyId(null);
+    }
+  };
+
+  const handleLoadPlaygroundWithKey = async (k: APIKey) => {
+    setError("");
+    setBusyKeyId(k.id);
+    try {
+      let raw = revealedMap[k.id];
+      if (!raw) {
+        const res = await revealAPIKey(k.id);
+        raw = res.raw_key;
+      }
+      setSavedPlaygroundKey(raw);
+      router.push("/playground");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "带入演练场失败");
+    } finally {
+      setBusyKeyId(null);
+    }
+  };
+
+  const handleRotateAPIKey = async (k: APIKey) => {
+    setError("");
+    setBusyKeyId(k.id);
+    try {
+      const res = await rotateAPIKey(k.id);
+      setRevealedKey(res.raw_key);
+      setRevealedMap((prev) => ({ ...prev, [k.id]: res.raw_key }));
+      setSavedPlaygroundKey(res.raw_key);
+      const ok = await copyToClipboard(res.raw_key);
+      if (ok) {
+        setCopied(true);
+        setCopiedKeyId(k.id);
+        setTimeout(() => setCopied(false), 1800);
+        setTimeout(() => setCopiedKeyId((cur) => (cur === k.id ? null : cur)), 1800);
+      }
+      setKeyNotice(`已为「${k.name}」重置密钥${ok ? "并自动复制到剪贴板" : ""}`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "重置密钥失败");
+    } finally {
+      setBusyKeyId(null);
     }
   };
 
@@ -323,6 +421,11 @@ export default function TenantsPage() {
             {error}
           </div>
         )}
+        {keyNotice && (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300">
+            {keyNotice}
+          </div>
+        )}
 
         {/* Four-Card Quota & Periodic Budget Banner */}
         {activeTenant && (
@@ -422,7 +525,7 @@ export default function TenantsPage() {
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs dark:border-emerald-500/40 dark:bg-emerald-500/10">
             <div>
               <div className="font-semibold text-emerald-800 dark:text-emerald-200">
-                新 API 密钥已签发（请立即复制 —— 服务端仅存 SHA-256 哈希）：
+                API 密钥明文（已通过 AES-256-GCM 安全托管，可随时在下方列表查看或复制）：
               </div>
               <code className="mt-1 block font-mono text-sm text-slate-900 dark:text-white">{revealedKey}</code>
             </div>
@@ -430,9 +533,12 @@ export default function TenantsPage() {
               <button
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard.writeText(revealedKey);
-                  setCopied(true);
-                  setTimeout(() => setCopied(false), 1500);
+                  void copyToClipboard(revealedKey).then((ok) => {
+                    if (ok) {
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 1500);
+                    }
+                  });
                 }}
                 className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-emerald-700 hover:bg-emerald-100/60 dark:border-emerald-400/30 dark:bg-slate-900 dark:text-emerald-200 dark:hover:bg-slate-800"
               >
@@ -498,7 +604,20 @@ export default function TenantsPage() {
                       <tr key={k.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
                         <td className="px-4 py-2.5">
                           <div className="font-medium text-slate-900 dark:text-white">{k.name}</div>
-                          <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">{k.key_prefix}••••••••</div>
+                          {revealedMap[k.id] ? (
+                            <code className="mt-0.5 inline-block rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[11px] text-indigo-800 ring-1 ring-indigo-200 dark:bg-indigo-500/15 dark:text-indigo-200 dark:ring-indigo-500/30">
+                              {revealedMap[k.id]}
+                            </code>
+                          ) : (
+                            <div className="flex items-center gap-1.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                              <span>{k.key_prefix}••••••••</span>
+                              {!k.can_reveal && (
+                                <span className="rounded bg-amber-50 px-1.5 py-0.2 font-sans text-[10px] text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                                  历史仅哈希
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td className="px-4 py-2.5">
                           <span
@@ -539,7 +658,51 @@ export default function TenantsPage() {
                           )}
                         </td>
                         <td className="px-4 py-2.5 text-right">
-                          <div className="inline-flex items-center gap-1.5">
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            {k.can_reveal && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={busyKeyId === k.id}
+                                  onClick={() => void handleCopyAPIKey(k)}
+                                  title="复制完整 API 密钥"
+                                  className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
+                                >
+                                  {copiedKeyId === k.id ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                                  {copiedKeyId === k.id ? "已复制" : "复制"}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyKeyId === k.id}
+                                  onClick={() => void handleToggleRevealAPIKey(k)}
+                                  title={revealedMap[k.id] ? "隐藏明文" : "查看完整密钥"}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-700"
+                                >
+                                  {revealedMap[k.id] ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                                  {revealedMap[k.id] ? "隐藏" : "查看"}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyKeyId === k.id}
+                                  onClick={() => void handleLoadPlaygroundWithKey(k)}
+                                  title="带入流式演练场测试"
+                                  className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
+                                >
+                                  <TerminalSquare className="h-3 w-3" />
+                                  演练场
+                                </button>
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              disabled={busyKeyId === k.id}
+                              onClick={() => void handleRotateAPIKey(k)}
+                              title="签发新密钥替代旧密钥并立即复制到剪贴板"
+                              className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300 dark:hover:bg-amber-500/25"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              {k.can_reveal ? "轮换" : "重置并复制"}
+                            </button>
                             <button
                               type="button"
                               onClick={() => openEditKeyModal(k)}

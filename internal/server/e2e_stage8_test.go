@@ -296,3 +296,103 @@ func TestStage8MultiCloudChannelsAndModelCatalog(t *testing.T) {
 		t.Fatalf("expected audit log recording azure_openai mapped actual_model=gpt-4o-eastasia-deploy, got %+v", logs)
 	}
 }
+
+func TestStage8SecretRevealAndRotate(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := config.DefaultConfig()
+	cfg.Kafka.WALDir = t.TempDir()
+	app, err := NewApp(ctx, cfg, logger.New("warn", "text"))
+	if err != nil {
+		t.Fatalf("NewApp failed: %v", err)
+	}
+	defer app.Close()
+
+	gw := httptest.NewServer(app.Handler)
+	defer gw.Close()
+
+	adminTok := mustAdminLogin(t, gw.URL, cfg.Security.AdminUsername, cfg.Security.AdminPassword)
+	chID := mustCreateChannel(t, gw.URL, adminTok, map[string]any{
+		"name":          "azure-reveal-test",
+		"vendor":        "azure",
+		"provider_type": "azure_openai",
+		"base_url":      "http://127.0.0.1:19090",
+		"api_key":       "az-secret-plain-9988",
+		"models":        []string{"gpt-4o"},
+		"tier_groups":   []string{"default"},
+	})
+	keyID, rawKey := mustCreateAPIKey(t, gw.URL, adminTok, 1, "revealable-key")
+
+	// 1. Reveal upstream channel secret.
+	revChReq, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/admin/channels/%d/reveal-key", gw.URL, chID), nil)
+	revChReq.Header.Set("Authorization", "Bearer "+adminTok)
+	revChResp, err := http.DefaultClient.Do(revChReq)
+	if err != nil || revChResp.StatusCode != http.StatusOK {
+		t.Fatalf("reveal-key failed: resp=%+v err=%v", revChResp, err)
+	}
+	var chSecret struct {
+		APIKey    string `json:"api_key"`
+		MaskedKey string `json:"masked_key"`
+	}
+	_ = json.NewDecoder(revChResp.Body).Decode(&chSecret)
+	_ = revChResp.Body.Close()
+	if chSecret.APIKey != "az-secret-plain-9988" || chSecret.MaskedKey == "" {
+		t.Fatalf("unexpected reveal-key output: %+v", chSecret)
+	}
+
+	// 2. Reveal newly issued tenant API key.
+	revKeyReq, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/admin/api-keys/%d/reveal", gw.URL, keyID), nil)
+	revKeyReq.Header.Set("Authorization", "Bearer "+adminTok)
+	revKeyResp, err := http.DefaultClient.Do(revKeyReq)
+	if err != nil || revKeyResp.StatusCode != http.StatusOK {
+		t.Fatalf("api-key reveal failed: resp=%+v err=%v", revKeyResp, err)
+	}
+	var keySecret struct {
+		RawKey string `json:"raw_key"`
+	}
+	_ = json.NewDecoder(revKeyResp.Body).Decode(&keySecret)
+	_ = revKeyResp.Body.Close()
+	if keySecret.RawKey != rawKey {
+		t.Fatalf("revealed raw_key=%q, want %q", keySecret.RawKey, rawKey)
+	}
+
+	// 3. Rotate API key: old key fails with 401, new key works with 200, and reveal returns new key.
+	rotReq, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/admin/api-keys/%d/rotate", gw.URL, keyID), nil)
+	rotReq.Header.Set("Authorization", "Bearer "+adminTok)
+	rotResp, err := http.DefaultClient.Do(rotReq)
+	if err != nil || rotResp.StatusCode != http.StatusOK {
+		t.Fatalf("api-key rotate failed: resp=%+v err=%v", rotResp, err)
+	}
+	var rotBody struct {
+		RawKey string        `json:"raw_key"`
+		APIKey domain.APIKey `json:"api_key"`
+	}
+	_ = json.NewDecoder(rotResp.Body).Decode(&rotBody)
+	_ = rotResp.Body.Close()
+	if rotBody.RawKey == "" || rotBody.RawKey == rawKey || !rotBody.APIKey.CanReveal {
+		t.Fatalf("unexpected rotate response: %+v", rotBody)
+	}
+
+	oldModelsReq, _ := http.NewRequest(http.MethodGet, gw.URL+"/v1/models", nil)
+	oldModelsReq.Header.Set("Authorization", "Bearer "+rawKey)
+	oldModelsResp, err := http.DefaultClient.Do(oldModelsReq)
+	if err != nil {
+		t.Fatalf("old key call failed: %v", err)
+	}
+	_ = oldModelsResp.Body.Close()
+	if oldModelsResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected old key to return 401 after rotation, got %d", oldModelsResp.StatusCode)
+	}
+
+	newModelsReq, _ := http.NewRequest(http.MethodGet, gw.URL+"/v1/models", nil)
+	newModelsReq.Header.Set("Authorization", "Bearer "+rotBody.RawKey)
+	newModelsResp, err := http.DefaultClient.Do(newModelsReq)
+	if err != nil {
+		t.Fatalf("new key call failed: %v", err)
+	}
+	_ = newModelsResp.Body.Close()
+	if newModelsResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected rotated key to return 200, got %d", newModelsResp.StatusCode)
+	}
+}

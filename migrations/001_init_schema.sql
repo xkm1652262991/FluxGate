@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
     name            VARCHAR(64)     NOT NULL,
     key_prefix      VARCHAR(16)     NOT NULL COMMENT '展示前缀 如 sk-fg-8a2f',
     key_hash        CHAR(64)        NOT NULL COMMENT 'SHA-256(raw_key)',
+    key_cipher      TEXT            NULL     COMMENT 'AES-256-GCM加密后的完整API Key(仅管理员显式查看/复制时解密)',
     status          TINYINT         NOT NULL DEFAULT 1 COMMENT '1:启用 2:禁用',
     quota_limit     BIGINT          NOT NULL DEFAULT -1 COMMENT '-1:不限(共享租户池) >=0:子配额上限',
     used_quota      BIGINT          NOT NULL DEFAULT 0 COMMENT '该Key累计已结算消耗',

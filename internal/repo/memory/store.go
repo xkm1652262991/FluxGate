@@ -130,6 +130,7 @@ func cloneAPIKey(k *domain.APIKey) *domain.APIKey {
 		return nil
 	}
 	cp := *k
+	cp.CanReveal = strings.TrimSpace(cp.KeyCipher) != ""
 	if k.AllowedModels != nil {
 		cp.AllowedModels = slices.Clone(k.AllowedModels)
 	}
@@ -449,6 +450,15 @@ func (v apiKeyRepoView) Update(_ context.Context, k *domain.APIKey) error {
 	}
 	if k.Name != "" {
 		cur.Name = k.Name
+	}
+	if k.KeyHash != "" && k.KeyHash != cur.KeyHash {
+		delete(v.s.keyHashes, cur.KeyHash)
+		cur.KeyPrefix = k.KeyPrefix
+		cur.KeyHash = k.KeyHash
+		cur.KeyCipher = k.KeyCipher
+		v.s.keyHashes[cur.KeyHash] = cur.ID
+	} else if k.KeyCipher != "" {
+		cur.KeyCipher = k.KeyCipher
 	}
 	if k.Status != 0 {
 		cur.Status = k.Status

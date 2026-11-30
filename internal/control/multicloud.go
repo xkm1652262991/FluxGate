@@ -611,3 +611,123 @@ func (h *Handler) handleFetchChannelModels(w http.ResponseWriter, r *http.Reques
 		Message:      msg,
 	})
 }
+
+func maskSecret(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	r := []rune(trimmed)
+	if len(r) <= 8 {
+		return strings.Repeat("*", len(r))
+	}
+	return string(r[:4]) + "••••" + string(r[len(r)-4:])
+}
+
+func (h *Handler) handleRevealChannelKey(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseUint64Path(w, r, "id")
+	if !ok {
+		return
+	}
+	ch, err := h.channelRepo.GetByID(r.Context(), id)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if ch == nil {
+		domain.ErrNotFound("channel not found").WriteJSON(w)
+		return
+	}
+	var plainKey string
+	if strings.TrimSpace(ch.APIKeyCipher) != "" {
+		plainKey, err = crypto.DecryptAESGCM(ch.APIKeyCipher, h.aesKey)
+		if err != nil {
+			domain.ErrUpstreamFailure("failed to decrypt channel api key", err).WriteJSON(w)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"channel_id":   ch.ID,
+		"channel_name": ch.Name,
+		"api_key":      plainKey,
+		"masked_key":   maskSecret(plainKey),
+	})
+}
+
+func (h *Handler) handleRevealAPIKey(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseUint64Path(w, r, "id")
+	if !ok {
+		return
+	}
+	k, err := h.apiKeyRepo.GetByID(r.Context(), id)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if k == nil {
+		domain.ErrNotFound("api key not found").WriteJSON(w)
+		return
+	}
+	if strings.TrimSpace(k.KeyCipher) == "" {
+		domain.ErrInvalidRequest("该历史密钥仅保留哈希校验值，无法还原明文；请点击「重置并复制」签发新密钥", nil).WriteJSON(w)
+		return
+	}
+	plainKey, err := crypto.DecryptAESGCM(k.KeyCipher, h.aesKey)
+	if err != nil {
+		domain.ErrUpstreamFailure("failed to decrypt API key", err).WriteJSON(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"api_key_id": k.ID,
+		"name":       k.Name,
+		"key_prefix": k.KeyPrefix,
+		"raw_key":    plainKey,
+		"masked_key": maskSecret(plainKey),
+	})
+}
+
+func (h *Handler) handleRotateAPIKey(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseUint64Path(w, r, "id")
+	if !ok {
+		return
+	}
+	existing, err := h.apiKeyRepo.GetByID(r.Context(), id)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if existing == nil {
+		domain.ErrNotFound("api key not found").WriteJSON(w)
+		return
+	}
+
+	oldHash := existing.KeyHash
+	rawKey, prefix, keyHash, err := crypto.GenerateAPIKey()
+	if err != nil {
+		domain.ErrUpstreamFailure("failed to generate new API key", err).WriteJSON(w)
+		return
+	}
+	keyCipher, err := crypto.EncryptAESGCM(rawKey, h.aesKey)
+	if err != nil {
+		domain.ErrUpstreamFailure("failed to encrypt new API key", err).WriteJSON(w)
+		return
+	}
+
+	existing.KeyPrefix = prefix
+	existing.KeyHash = keyHash
+	existing.KeyCipher = keyCipher
+	existing.CanReveal = true
+
+	if err := h.apiKeyRepo.Update(r.Context(), existing); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if h.cache != nil {
+		h.cache.InvalidateAPIKey(r.Context(), oldHash)
+		h.cache.InvalidateAPIKey(r.Context(), existing.KeyHash)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"raw_key": rawKey,
+		"api_key": existing,
+	})
+}

@@ -36,6 +36,7 @@ export interface APIKey {
   tenant_id: number;
   name: string;
   key_prefix: string;
+  can_reveal?: boolean;
   status: number;
   quota_limit: number;
   used_quota: number;
@@ -58,6 +59,21 @@ export interface APIKey {
 export interface CreateAPIKeyResponse {
   raw_key: string;
   api_key: APIKey;
+}
+
+export interface RevealChannelKeyResponse {
+  channel_id: number;
+  channel_name: string;
+  api_key: string;
+  masked_key: string;
+}
+
+export interface RevealAPIKeyResponse {
+  api_key_id: number;
+  name: string;
+  key_prefix: string;
+  raw_key: string;
+  masked_key: string;
 }
 
 export interface Channel {

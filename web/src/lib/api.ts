@@ -17,6 +17,8 @@ import type {
   ModelPricing,
   QuotaLedgerEntry,
   RerankResponse,
+  RevealAPIKeyResponse,
+  RevealChannelKeyResponse,
   StreamTelemetry,
   Tenant,
   ToolCall,
@@ -209,6 +211,14 @@ export async function deleteAPIKey(id: number): Promise<void> {
   await adminFetch(`/api/admin/api-keys/${id}`, { method: "DELETE" });
 }
 
+export async function revealAPIKey(id: number): Promise<RevealAPIKeyResponse> {
+  return adminFetch<RevealAPIKeyResponse>(`/api/admin/api-keys/${id}/reveal`, { method: "POST" });
+}
+
+export async function rotateAPIKey(id: number): Promise<CreateAPIKeyResponse> {
+  return adminFetch<CreateAPIKeyResponse>(`/api/admin/api-keys/${id}/rotate`, { method: "POST" });
+}
+
 export async function listChannels(): Promise<Channel[]> {
   const res = await adminFetch<{ items: Channel[] }>("/api/admin/channels");
   return res.items || [];
@@ -283,6 +293,10 @@ export async function fetchChannelModels(id: number, apply = false): Promise<Cha
     method: "POST",
     body: JSON.stringify({ apply }),
   });
+}
+
+export async function revealChannelKey(id: number): Promise<RevealChannelKeyResponse> {
+  return adminFetch<RevealChannelKeyResponse>(`/api/admin/channels/${id}/reveal-key`, { method: "POST" });
 }
 
 export async function fetchMetricsOverview(hours = 24): Promise<MetricsOverview> {

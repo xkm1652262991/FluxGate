@@ -135,6 +135,8 @@ type APIKey struct {
 	Name             string     `json:"name"`
 	KeyPrefix        string     `json:"key_prefix"`
 	KeyHash          string     `json:"-"`
+	KeyCipher        string     `json:"-"`
+	CanReveal        bool       `json:"can_reveal"`
 	Status           int8       `json:"status"`
 	QuotaLimit       int64      `json:"quota_limit"`
 	UsedQuota        int64      `json:"used_quota"`
