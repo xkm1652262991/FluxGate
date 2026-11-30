@@ -231,25 +231,41 @@ export default function DashboardPage() {
         {/* Charts */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800/80 dark:bg-[#0f1624] dark:shadow-none">
-            <div className="mb-3 flex items-center justify-between">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-slate-800 dark:text-slate-200">请求量与 Token 吞吐趋势</h2>
-              <span className="text-xs text-slate-500">分桶时间序列</span>
+              <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-indigo-600 dark:bg-indigo-400" />
+                  请求数
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-emerald-500 dark:bg-emerald-400" />
+                  Token 数
+                </span>
+              </div>
             </div>
             <div className="h-64 w-full">
               {overview && overview.timeseries.length > 0 ? (
                 <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={overview.timeseries}>
+                  <AreaChart data={overview.timeseries} margin={{ top: 6, right: 6, left: -12, bottom: 0 }}>
                     <defs>
                       <linearGradient id="reqGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#6366f1" stopOpacity={isDark ? 0.35 : 0.25} />
+                        <stop offset="5%" stopColor="#6366f1" stopOpacity={isDark ? 0.38 : 0.25} />
                         <stop offset="95%" stopColor="#6366f1" stopOpacity={0} />
                       </linearGradient>
+                      <linearGradient id="tokGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#10b981" stopOpacity={isDark ? 0.24 : 0.16} />
+                        <stop offset="95%" stopColor="#10b981" stopOpacity={0} />
+                      </linearGradient>
                     </defs>
-                    <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} />
-                    <XAxis dataKey="bucket" stroke={axisStroke} fontSize={11} />
-                    <YAxis yAxisId="left" stroke={axisStroke} fontSize={11} />
-                    <YAxis yAxisId="right" orientation="right" stroke={axisStroke} fontSize={11} />
-                    <Tooltip contentStyle={tooltipStyle} />
+                    <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} vertical={false} />
+                    <XAxis dataKey="bucket" stroke={axisStroke} fontSize={11} minTickGap={24} tickLine={false} />
+                    <YAxis yAxisId="left" stroke={axisStroke} fontSize={11} tickLine={false} axisLine={false} />
+                    <YAxis yAxisId="right" orientation="right" stroke={axisStroke} fontSize={11} tickLine={false} axisLine={false} />
+                    <Tooltip
+                      contentStyle={tooltipStyle}
+                      formatter={(val, name) => [formatNumber(Number(val ?? 0)), String(name ?? "")]}
+                    />
                     <Area
                       yAxisId="left"
                       type="monotone"
@@ -257,7 +273,9 @@ export default function DashboardPage() {
                       name="请求数"
                       stroke={isDark ? "#818cf8" : "#4f46e5"}
                       fill="url(#reqGrad)"
-                      strokeWidth={2}
+                      strokeWidth={2.2}
+                      dot={false}
+                      activeDot={{ r: 4 }}
                     />
                     <Area
                       yAxisId="right"
@@ -265,8 +283,10 @@ export default function DashboardPage() {
                       dataKey="tokens"
                       name="Token 数"
                       stroke={isDark ? "#34d399" : "#10b981"}
-                      fillOpacity={0}
+                      fill="url(#tokGrad)"
                       strokeWidth={2}
+                      dot={false}
+                      activeDot={{ r: 4 }}
                     />
                   </AreaChart>
                 </ResponsiveContainer>
@@ -279,20 +299,44 @@ export default function DashboardPage() {
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800/80 dark:bg-[#0f1624] dark:shadow-none">
-            <div className="mb-3 flex items-center justify-between">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-slate-800 dark:text-slate-200">TTFT 首字延迟趋势与渠道分流占比</h2>
-              <span className="text-xs text-slate-500">均值 vs P95 (ms)</span>
+              <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-sky-500 dark:bg-sky-400" />
+                  平均 TTFT
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-amber-500" />
+                  P95 TTFT
+                </span>
+              </div>
             </div>
             <div className="h-52 w-full">
               {overview && overview.timeseries.length > 0 ? (
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={overview.timeseries}>
-                    <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} />
-                    <XAxis dataKey="bucket" stroke={axisStroke} fontSize={11} />
-                    <YAxis stroke={axisStroke} fontSize={11} />
-                    <Tooltip contentStyle={tooltipStyle} />
-                    <Bar dataKey="avg_ttft_ms" name="平均 TTFT (ms)" fill={isDark ? "#38bdf8" : "#0ea5e9"} radius={[4, 4, 0, 0]} />
-                    <Bar dataKey="p95_ttft_ms" name="P95 TTFT (ms)" fill="#f59e0b" radius={[4, 4, 0, 0]} />
+                  <BarChart data={overview.timeseries} margin={{ top: 6, right: 6, left: -12, bottom: 0 }} barGap={3}>
+                    <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} vertical={false} />
+                    <XAxis dataKey="bucket" stroke={axisStroke} fontSize={11} minTickGap={24} tickLine={false} />
+                    <YAxis stroke={axisStroke} fontSize={11} tickLine={false} axisLine={false} unit="ms" />
+                    <Tooltip
+                      contentStyle={tooltipStyle}
+                      formatter={(val, name) => [`${Math.round(Number(val ?? 0))} ms`, String(name ?? "")]}
+                    />
+                    <Bar
+                      dataKey="avg_ttft_ms"
+                      name="平均 TTFT"
+                      fill={isDark ? "#38bdf8" : "#0ea5e9"}
+                      radius={[4, 4, 0, 0]}
+                      maxBarSize={14}
+                    />
+                    <Bar
+                      dataKey="p95_ttft_ms"
+                      name="P95 TTFT"
+                      fill="#f59e0b"
+                      radius={[4, 4, 0, 0]}
+                      maxBarSize={14}
+                    />
                   </BarChart>
                 </ResponsiveContainer>
               ) : (
