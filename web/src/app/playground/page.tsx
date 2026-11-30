@@ -479,14 +479,17 @@ export default function PlaygroundPage() {
     setEndpointMode(tab);
   };
 
+  const selectCls =
+    "w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-100";
+
   return (
     <AppShell>
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-white">多协议与多模态演练场</h1>
-            <p className="text-sm text-slate-400">
-              全面覆盖 OpenAI Chat、Claude 原生 <code className="text-slate-300">/v1/messages</code>（x-api-key）、文生图、TTS/STT 语音、Embeddings 与 Rerank
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-white">多协议与多模态演练场</h1>
+            <p className="text-sm text-slate-500 dark:text-slate-400">
+              全面覆盖 OpenAI Chat、Claude 原生 <code className="font-mono text-slate-700 dark:text-slate-300">/v1/messages</code>（x-api-key）、文生图、TTS/STT 语音、Embeddings 与 Rerank
             </p>
           </div>
           {endpointMode === "chat" && (
@@ -495,8 +498,8 @@ export default function PlaygroundPage() {
               onClick={() => setShowChaos((s) => !s)}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium ${
                 showChaos
-                  ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
-                  : "border-slate-700 bg-[#0f1624] text-slate-300"
+                  ? "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-200"
+                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#0f1624] dark:text-slate-300"
               }`}
             >
               <Flame className="h-3.5 w-3.5" />
@@ -506,73 +509,38 @@ export default function PlaygroundPage() {
         </div>
 
         {/* Endpoint Mode Tabs */}
-        <div className="flex flex-wrap gap-1 rounded-xl border border-slate-800 bg-[#0f1624] p-1 text-xs">
-          <button
-            type="button"
-            onClick={() => switchTab("chat")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-              endpointMode === "chat" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            Chat 对话
-          </button>
-          <button
-            type="button"
-            onClick={() => switchTab("anthropic")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-              endpointMode === "anthropic" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            <Terminal className="h-3.5 w-3.5" />
-            Claude 原生 (/v1/messages)
-          </button>
-          <button
-            type="button"
-            onClick={() => switchTab("images")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-              endpointMode === "images" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            <ImageIcon className="h-3.5 w-3.5" />
-            文生图 (Images)
-          </button>
-          <button
-            type="button"
-            onClick={() => switchTab("audio")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-              endpointMode === "audio" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            <Volume2 className="h-3.5 w-3.5" />
-            语音合成 / 识别 (Audio)
-          </button>
-          <button
-            type="button"
-            onClick={() => switchTab("embeddings")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-              endpointMode === "embeddings" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            <Layers className="h-3.5 w-3.5" />
-            Embeddings
-          </button>
-          <button
-            type="button"
-            onClick={() => switchTab("rerank")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-              endpointMode === "rerank" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            <BrainCircuit className="h-3.5 w-3.5" />
-            Rerank
-          </button>
+        <div className="flex flex-wrap gap-1 rounded-xl border border-slate-200 bg-white p-1 text-xs shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none">
+          {[
+            { id: "chat" as EndpointTab, icon: Sparkles, label: "Chat 对话" },
+            { id: "anthropic" as EndpointTab, icon: Terminal, label: "Claude 原生 (/v1/messages)" },
+            { id: "images" as EndpointTab, icon: ImageIcon, label: "文生图 (Images)" },
+            { id: "audio" as EndpointTab, icon: Volume2, label: "语音合成 / 识别 (Audio)" },
+            { id: "embeddings" as EndpointTab, icon: Layers, label: "Embeddings" },
+            { id: "rerank" as EndpointTab, icon: BrainCircuit, label: "Rerank" },
+          ].map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => switchTab(item.id)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                  endpointMode === item.id
+                    ? "bg-indigo-600 text-white shadow-sm"
+                    : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-transparent dark:hover:text-slate-200"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                {item.label}
+              </button>
+            );
+          })}
         </div>
 
         {/* Config Bar */}
-        <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-800 bg-[#0f1624] p-3.5 md:grid-cols-12 text-xs">
+        <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-white p-3.5 text-xs shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none md:grid-cols-12">
           <div className={endpointMode === "chat" || endpointMode === "anthropic" ? "md:col-span-4" : "md:col-span-12"}>
-            <label className="mb-1 block text-slate-400">
+            <label className="mb-1 block text-slate-600 dark:text-slate-400">
               客户端 API 密钥 (sk-fg-...){endpointMode === "anthropic" ? " · 使用 x-api-key 请求头" : ""}
             </label>
             <input
@@ -580,18 +548,14 @@ export default function PlaygroundPage() {
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
               placeholder="粘贴 sk-fg-... 密钥，或前往大盘一键初始化"
-              className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-1.5 font-mono text-slate-100"
+              className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 font-mono text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-100"
             />
           </div>
           {endpointMode === "chat" && (
             <>
               <div className="md:col-span-3">
-                <label className="mb-1 block text-slate-400">目标模型</label>
-                <select
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-1.5 text-slate-100"
-                >
+                <label className="mb-1 block text-slate-600 dark:text-slate-400">目标模型</label>
+                <select value={model} onChange={(e) => setModel(e.target.value)} className={selectCls}>
                   <option value="gpt-4o">gpt-4o</option>
                   <option value="gpt-4o-mini">gpt-4o-mini</option>
                   <option value="deepseek-chat">deepseek-chat</option>
@@ -600,22 +564,22 @@ export default function PlaygroundPage() {
                 </select>
               </div>
               <div className="md:col-span-1">
-                <label className="mb-1 block text-slate-400">Max Tok</label>
+                <label className="mb-1 block text-slate-600 dark:text-slate-400">Max Tok</label>
                 <input
                   type="number"
                   value={maxTokens}
                   onChange={(e) => setMaxTokens(Number(e.target.value))}
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-1.5 text-slate-100"
+                  className="w-full rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-100"
                 />
               </div>
               <div className="flex items-end md:col-span-2">
-                <label className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#090d16] py-1.5 text-slate-200">
+                <label className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 py-1.5 text-slate-700 dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-200">
                   <input type="checkbox" checked={stream} onChange={(e) => setStream(e.target.checked)} />
                   SSE 流式
                 </label>
               </div>
               <div className="flex items-end md:col-span-2">
-                <label className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-indigo-500/30 bg-indigo-500/10 py-1.5 text-indigo-200">
+                <label className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 py-1.5 text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-200">
                   <input type="checkbox" checked={enableTools} onChange={(e) => setEnableTools(e.target.checked)} />
                   挂载示例工具
                 </label>
@@ -625,28 +589,24 @@ export default function PlaygroundPage() {
           {endpointMode === "anthropic" && (
             <>
               <div className="md:col-span-4">
-                <label className="mb-1 block text-slate-400">Anthropic 入站目标模型</label>
-                <select
-                  value={anthModel}
-                  onChange={(e) => setAnthModel(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-1.5 text-slate-100"
-                >
+                <label className="mb-1 block text-slate-600 dark:text-slate-400">Anthropic 入站目标模型</label>
+                <select value={anthModel} onChange={(e) => setAnthModel(e.target.value)} className={selectCls}>
                   <option value="claude-3-5-sonnet">claude-3-5-sonnet（直连 Anthropic 渠道）</option>
                   <option value="gpt-4o">gpt-4o（经 /v1/messages 跨协议转译至 OpenAI）</option>
                   <option value="deepseek-reasoner">deepseek-reasoner（思维链反向封装 thinking_delta）</option>
                 </select>
               </div>
               <div className="md:col-span-2">
-                <label className="mb-1 block text-slate-400">Max Tokens</label>
+                <label className="mb-1 block text-slate-600 dark:text-slate-400">Max Tokens</label>
                 <input
                   type="number"
                   value={maxTokens}
                   onChange={(e) => setMaxTokens(Number(e.target.value))}
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-1.5 text-slate-100"
+                  className="w-full rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-100"
                 />
               </div>
               <div className="flex items-end md:col-span-2">
-                <label className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#090d16] py-1.5 text-slate-200">
+                <label className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 py-1.5 text-slate-700 dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-200">
                   <input type="checkbox" checked={stream} onChange={(e) => setStream(e.target.checked)} />
                   Anthropic SSE 流
                 </label>
@@ -656,22 +616,22 @@ export default function PlaygroundPage() {
         </div>
 
         {showChaos && endpointMode === "chat" && (
-          <div className="grid grid-cols-1 gap-3 rounded-xl border border-amber-500/30 bg-amber-500/5 p-3.5 md:grid-cols-3 text-xs">
+          <div className="grid grid-cols-1 gap-3 rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 text-xs dark:border-amber-500/30 dark:bg-amber-500/5 md:grid-cols-3">
             <div>
-              <label className="mb-1 block text-amber-200">模拟首字延迟 (X-Mock-TTFT-Ms)</label>
+              <label className="mb-1 block text-amber-800 dark:text-amber-200">模拟首字延迟 (X-Mock-TTFT-Ms)</label>
               <input
                 value={mockTTFT}
                 onChange={(e) => setMockTTFT(e.target.value)}
                 placeholder="例如 500"
-                className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-1.5 text-white"
+                className="w-full rounded-lg border border-amber-200 bg-white px-3 py-1.5 text-slate-900 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
               />
             </div>
             <div>
-              <label className="mb-1 block text-amber-200">强制故障状态码 (X-Mock-Force-Status)</label>
+              <label className="mb-1 block text-amber-800 dark:text-amber-200">强制故障状态码 (X-Mock-Force-Status)</label>
               <select
                 value={mockForceStatus}
                 onChange={(e) => setMockForceStatus(e.target.value)}
-                className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-1.5 text-white"
+                className="w-full rounded-lg border border-amber-200 bg-white px-3 py-1.5 text-slate-900 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
               >
                 <option value="">无故障（健康）</option>
                 <option value="429">429 上游限流（触发 L2 冷却与故障转移）</option>
@@ -680,12 +640,12 @@ export default function PlaygroundPage() {
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-amber-200">模拟流式断线 (X-Mock-Drop-After-Chunks)</label>
+              <label className="mb-1 block text-amber-800 dark:text-amber-200">模拟流式断线 (X-Mock-Drop-After-Chunks)</label>
               <input
                 value={mockDropAfter}
                 onChange={(e) => setMockDropAfter(e.target.value)}
                 placeholder="例如 5（中途 EOF 断流）"
-                className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-1.5 text-white"
+                className="w-full rounded-lg border border-amber-200 bg-white px-3 py-1.5 text-slate-900 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
               />
             </div>
           </div>
@@ -695,25 +655,25 @@ export default function PlaygroundPage() {
           {/* Left Main Panel */}
           <div className="lg:col-span-8">
             {endpointMode === "chat" && (
-              <div className="flex h-[540px] flex-col rounded-xl border border-slate-800 bg-[#0f1624]">
+              <div className="flex h-[540px] flex-col rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none">
                 <div className="flex-1 space-y-3 overflow-y-auto p-4">
                   {messages.map((m, idx) => (
                     <div
                       key={idx}
                       className={`rounded-xl border px-3.5 py-2.5 text-sm leading-relaxed ${
                         m.role === "user"
-                          ? "ml-10 border-indigo-500/30 bg-indigo-500/10 text-slate-100"
+                          ? "ml-10 border-indigo-200 bg-indigo-50 text-slate-900 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-slate-100"
                           : m.role === "system"
-                            ? "border-slate-800 bg-[#090d16] text-xs text-slate-400"
-                            : "mr-10 border-slate-800 bg-[#0c121e] text-slate-200"
+                            ? "border-slate-200 bg-slate-50 text-xs text-slate-500 dark:border-slate-800 dark:bg-[#090d16] dark:text-slate-400"
+                            : "mr-10 border-slate-200 bg-slate-50/70 text-slate-800 dark:border-slate-800 dark:bg-[#0c121e] dark:text-slate-200"
                       }`}
                     >
-                      <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                      <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
                         {ROLE_LABELS[m.role] || m.role}
                       </div>
                       {m.reasoning_content && (
-                        <div className="mb-2 rounded-lg border border-sky-500/20 bg-sky-500/5 px-3 py-2 text-xs text-sky-200">
-                          <div className="mb-1 flex items-center gap-1 font-semibold text-sky-300">
+                        <div className="mb-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900 dark:border-sky-500/20 dark:bg-sky-500/5 dark:text-sky-200">
+                          <div className="mb-1 flex items-center gap-1 font-semibold text-sky-700 dark:text-sky-300">
                             <BrainCircuit className="h-3.5 w-3.5" />
                             深度思考过程 (reasoning_content)
                           </div>
@@ -721,13 +681,13 @@ export default function PlaygroundPage() {
                         </div>
                       )}
                       {m.tool_calls && m.tool_calls.length > 0 && (
-                        <div className="mb-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                          <div className="mb-1 flex items-center gap-1 font-semibold text-amber-300">
+                        <div className="mb-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-200">
+                          <div className="mb-1 flex items-center gap-1 font-semibold text-amber-700 dark:text-amber-300">
                             <Wrench className="h-3.5 w-3.5" />
                             Function Calling 工具调用 (tool_calls)
                           </div>
                           {m.tool_calls.map((tc, tIdx) => (
-                            <div key={tIdx} className="font-mono text-[11px] text-amber-100">
+                            <div key={tIdx} className="font-mono text-[11px] text-amber-800 dark:text-amber-100">
                               {tc.function.name}({tc.function.arguments})
                             </div>
                           ))}
@@ -742,7 +702,7 @@ export default function PlaygroundPage() {
                   ))}
                 </div>
 
-                <div className="border-t border-slate-800 p-3">
+                <div className="border-t border-slate-200 p-3 dark:border-slate-800">
                   <div className="flex gap-2">
                     <textarea
                       rows={2}
@@ -755,7 +715,7 @@ export default function PlaygroundPage() {
                         }
                       }}
                       placeholder="向 FluxGate 发送测试问题（Enter 发送，Shift+Enter 换行）..."
-                      className="flex-1 resize-none rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
+                      className="flex-1 resize-none rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-white dark:focus:bg-[#090d16]"
                     />
                     {streaming ? (
                       <button
@@ -783,27 +743,27 @@ export default function PlaygroundPage() {
             )}
 
             {endpointMode === "anthropic" && (
-              <div className="flex h-[540px] flex-col rounded-xl border border-slate-800 bg-[#0f1624]">
-                <div className="border-b border-slate-800 bg-[#090d16] p-3 text-xs">
-                  <div className="mb-1 flex items-center justify-between text-slate-400">
+              <div className="flex h-[540px] flex-col rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none">
+                <div className="border-b border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-[#090d16]">
+                  <div className="mb-1 flex items-center justify-between text-slate-600 dark:text-slate-400">
                     <span>Anthropic System Prompt（支持 Claude Code CLI 原生接入格式）</span>
-                    <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
+                    <span className="rounded bg-emerald-50 px-2 py-0.5 font-mono text-[10px] text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-0">
                       POST /v1/messages · Header: x-api-key
                     </span>
                   </div>
                   <input
                     value={anthSystem}
                     onChange={(e) => setAnthSystem(e.target.value)}
-                    className="w-full rounded border border-slate-800 bg-[#0c121e] px-2.5 py-1.5 text-slate-200 outline-none focus:border-indigo-500"
+                    className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-slate-800 outline-none focus:border-indigo-500 dark:border-slate-800 dark:bg-[#0c121e] dark:text-slate-200"
                   />
                 </div>
                 <div className="flex-1 space-y-3 overflow-y-auto p-4">
                   {anthMessages.length === 0 && (
-                    <div className="rounded-xl border border-dashed border-slate-800 p-6 text-center text-xs text-slate-500">
+                    <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/50 p-6 text-center text-xs text-slate-500 dark:border-slate-800 dark:bg-transparent">
                       本页直接通过 Anthropic 原生协议调用{" "}
-                      <code className="text-slate-300">/v1/messages</code>，
+                      <code className="font-mono text-slate-700 dark:text-slate-300">/v1/messages</code>，
                       既可直接命中 Claude 渠道，也可无缝容灾切换至 OpenAI/DeepSeek 渠道并实时反向输出标准{" "}
-                      <code className="text-slate-300">message_start → content_block_delta → message_stop</code> 事件流。
+                      <code className="font-mono text-slate-700 dark:text-slate-300">message_start → content_block_delta → message_stop</code> 事件流。
                     </div>
                   )}
                   {anthMessages.map((m, idx) => (
@@ -811,16 +771,16 @@ export default function PlaygroundPage() {
                       key={idx}
                       className={`rounded-xl border px-3.5 py-2.5 text-sm leading-relaxed ${
                         m.role === "user"
-                          ? "ml-10 border-indigo-500/30 bg-indigo-500/10 text-slate-100"
-                          : "mr-10 border-slate-800 bg-[#0c121e] text-slate-200"
+                          ? "ml-10 border-indigo-200 bg-indigo-50 text-slate-900 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-slate-100"
+                          : "mr-10 border-slate-200 bg-slate-50/70 text-slate-800 dark:border-slate-800 dark:bg-[#0c121e] dark:text-slate-200"
                       }`}
                     >
-                      <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                      <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
                         {m.role === "user" ? "User (Anthropic Block)" : "Claude Assistant"}
                       </div>
                       {m.thinking && (
-                        <div className="mb-2 rounded-lg border border-sky-500/20 bg-sky-500/5 px-3 py-2 text-xs text-sky-200">
-                          <div className="mb-1 font-semibold text-sky-300">Thinking Block (thinking_delta)</div>
+                        <div className="mb-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900 dark:border-sky-500/20 dark:bg-sky-500/5 dark:text-sky-200">
+                          <div className="mb-1 font-semibold text-sky-700 dark:text-sky-300">Thinking Block (thinking_delta)</div>
                           <div className="whitespace-pre-wrap">{m.thinking}</div>
                         </div>
                       )}
@@ -828,7 +788,7 @@ export default function PlaygroundPage() {
                     </div>
                   ))}
                 </div>
-                <div className="border-t border-slate-800 p-3">
+                <div className="border-t border-slate-200 p-3 dark:border-slate-800">
                   <div className="flex gap-2">
                     <textarea
                       rows={2}
@@ -841,7 +801,7 @@ export default function PlaygroundPage() {
                         }
                       }}
                       placeholder="向原生 /v1/messages 端点发送消息..."
-                      className="flex-1 resize-none rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
+                      className="flex-1 resize-none rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-white dark:focus:bg-[#090d16]"
                     />
                     <button
                       type="button"
@@ -858,49 +818,33 @@ export default function PlaygroundPage() {
             )}
 
             {endpointMode === "images" && (
-              <div className="space-y-4 rounded-xl border border-slate-800 bg-[#0f1624] p-4 text-xs">
+              <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 text-xs shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none">
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
                   <div>
-                    <label className="mb-1 block font-medium text-slate-300">绘图模型</label>
-                    <select
-                      value={imgModel}
-                      onChange={(e) => setImgModel(e.target.value)}
-                      className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
-                    >
+                    <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">绘图模型</label>
+                    <select value={imgModel} onChange={(e) => setImgModel(e.target.value)} className={selectCls}>
                       <option value="dall-e-3">dall-e-3</option>
                       <option value="gpt-image-1">gpt-image-1</option>
                     </select>
                   </div>
                   <div>
-                    <label className="mb-1 block font-medium text-slate-300">分辨率 Size</label>
-                    <select
-                      value={imgSize}
-                      onChange={(e) => setImgSize(e.target.value)}
-                      className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
-                    >
+                    <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">分辨率 Size</label>
+                    <select value={imgSize} onChange={(e) => setImgSize(e.target.value)} className={selectCls}>
                       <option value="1024x1024">1024x1024 (1.0x)</option>
                       <option value="1024x1792">1024x1792 竖版 (1.5x)</option>
                       <option value="1792x1024">1792x1024 横版 (1.5x)</option>
                     </select>
                   </div>
                   <div>
-                    <label className="mb-1 block font-medium text-slate-300">画质 Quality</label>
-                    <select
-                      value={imgQuality}
-                      onChange={(e) => setImgQuality(e.target.value)}
-                      className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
-                    >
+                    <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">画质 Quality</label>
+                    <select value={imgQuality} onChange={(e) => setImgQuality(e.target.value)} className={selectCls}>
                       <option value="standard">standard (1.0x)</option>
                       <option value="hd">hd 高清 (2.0x)</option>
                     </select>
                   </div>
                   <div>
-                    <label className="mb-1 block font-medium text-slate-300">生成张数 (N)</label>
-                    <select
-                      value={imgN}
-                      onChange={(e) => setImgN(Number(e.target.value))}
-                      className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
-                    >
+                    <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">生成张数 (N)</label>
+                    <select value={imgN} onChange={(e) => setImgN(Number(e.target.value))} className={selectCls}>
                       <option value={1}>1 张</option>
                       <option value={2}>2 张</option>
                       <option value={3}>3 张</option>
@@ -909,21 +853,25 @@ export default function PlaygroundPage() {
                   </div>
                 </div>
                 <div>
-                  <label className="mb-1 block font-medium text-slate-300">视觉生成提示词 (Prompt)</label>
+                  <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">视觉生成提示词 (Prompt)</label>
                   <textarea
                     rows={3}
                     value={imgPrompt}
                     onChange={(e) => setImgPrompt(e.target.value)}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] p-3 text-sm text-white outline-none focus:border-indigo-500"
+                    className="w-full rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
                   />
                 </div>
-                <div className="flex items-center justify-between">
-                  {actionError ? <span className="text-rose-300">{actionError}</span> : <span className="text-slate-500">按「张数 × 画质倍率 × 分辨率倍率 × 租户分组折扣」精确计量</span>}
+                <div className="flex items-center justify-between gap-2">
+                  {actionError ? (
+                    <span className="text-rose-600 dark:text-rose-300">{actionError}</span>
+                  ) : (
+                    <span className="text-slate-500">按「张数 × 画质倍率 × 分辨率倍率 × 租户分组折扣」精确计量</span>
+                  )}
                   <button
                     type="button"
                     onClick={() => void handleGenerateImages()}
                     disabled={!apiKey.trim() || actionLoading}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
                   >
                     <ImageIcon className="h-3.5 w-3.5" />
                     {actionLoading ? "生图中..." : "生成图片 (/v1/images/generations)"}
@@ -934,10 +882,10 @@ export default function PlaygroundPage() {
                     {imgResult.data.map((item, i) => {
                       const src = item.url || (item.b64_json ? `data:image/png;base64,${item.b64_json}` : "");
                       return (
-                        <div key={i} className="overflow-hidden rounded-xl border border-slate-800 bg-[#090d16]">
+                        <div key={i} className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-[#090d16]">
                           {src && <img src={src} alt={`generated-${i}`} className="w-full object-cover" />}
                           {item.revised_prompt && (
-                            <div className="p-2.5 text-[11px] text-slate-300">{item.revised_prompt}</div>
+                            <div className="p-2.5 text-[11px] text-slate-600 dark:text-slate-300">{item.revised_prompt}</div>
                           )}
                         </div>
                       );
@@ -950,34 +898,28 @@ export default function PlaygroundPage() {
             {endpointMode === "audio" && (
               <div className="space-y-4 text-xs">
                 {actionError && (
-                  <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-rose-200">{actionError}</div>
+                  <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
+                    {actionError}
+                  </div>
                 )}
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                   {/* TTS */}
-                  <div className="space-y-3 rounded-xl border border-slate-800 bg-[#0f1624] p-4">
-                    <div className="flex items-center gap-2 font-semibold text-white">
-                      <Volume2 className="h-4 w-4 text-indigo-400" />
-                      语音合成 TTS (<code className="text-indigo-300">/v1/audio/speech</code>)
+                  <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none">
+                    <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-white">
+                      <Volume2 className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                      语音合成 TTS (<code className="font-mono text-indigo-600 dark:text-indigo-300">/v1/audio/speech</code>)
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       <div>
-                        <label className="mb-1 block text-slate-400">TTS 模型</label>
-                        <select
-                          value={ttsModel}
-                          onChange={(e) => setTtsModel(e.target.value)}
-                          className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-1.5 text-white"
-                        >
+                        <label className="mb-1 block text-slate-500 dark:text-slate-400">TTS 模型</label>
+                        <select value={ttsModel} onChange={(e) => setTtsModel(e.target.value)} className={selectCls}>
                           <option value="tts-1">tts-1 (7,500 mq/1K字符)</option>
                           <option value="tts-1-hd">tts-1-hd (15,000 mq/1K字符)</option>
                         </select>
                       </div>
                       <div>
-                        <label className="mb-1 block text-slate-400">音色 Voice</label>
-                        <select
-                          value={ttsVoice}
-                          onChange={(e) => setTtsVoice(e.target.value)}
-                          className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-1.5 text-white"
-                        >
+                        <label className="mb-1 block text-slate-500 dark:text-slate-400">音色 Voice</label>
+                        <select value={ttsVoice} onChange={(e) => setTtsVoice(e.target.value)} className={selectCls}>
                           <option value="alloy">alloy</option>
                           <option value="nova">nova</option>
                           <option value="shimmer">shimmer</option>
@@ -986,12 +928,12 @@ export default function PlaygroundPage() {
                       </div>
                     </div>
                     <div>
-                      <label className="mb-1 block text-slate-400">待合成文本（当前 {ttsInput.length} 字符）</label>
+                      <label className="mb-1 block text-slate-500 dark:text-slate-400">待合成文本（当前 {ttsInput.length} 字符）</label>
                       <textarea
                         rows={4}
                         value={ttsInput}
                         onChange={(e) => setTtsInput(e.target.value)}
-                        className="w-full rounded-lg border border-slate-700 bg-[#090d16] p-2.5 text-slate-100 outline-none focus:border-indigo-500"
+                        className="w-full rounded-lg border border-slate-300 bg-slate-50 p-2.5 text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-100"
                       />
                     </div>
                     <button
@@ -1003,12 +945,12 @@ export default function PlaygroundPage() {
                       {actionLoading ? "合成音频流中..." : "合成二进制音频流"}
                     </button>
                     {ttsAudioUrl && (
-                      <div className="space-y-2 rounded-lg border border-slate-800 bg-[#090d16] p-3">
+                      <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-[#090d16]">
                         <audio controls src={ttsAudioUrl} className="w-full" />
                         <button
                           type="button"
                           onClick={() => void handleRunSTT(ttsBlob || undefined, "tts-synthesized.wav")}
-                          className="w-full rounded-lg border border-emerald-500/40 bg-emerald-500/10 py-1.5 font-medium text-emerald-200 hover:bg-emerald-500/20"
+                          className="w-full rounded-lg border border-emerald-300 bg-emerald-50 py-1.5 font-medium text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-200 dark:hover:bg-emerald-500/20"
                         >
                           一键将生成的音频送入 Whisper STT 验证闭环 →
                         </button>
@@ -1017,22 +959,18 @@ export default function PlaygroundPage() {
                   </div>
 
                   {/* STT */}
-                  <div className="space-y-3 rounded-xl border border-slate-800 bg-[#0f1624] p-4">
-                    <div className="flex items-center gap-2 font-semibold text-white">
-                      <Mic className="h-4 w-4 text-sky-400" />
-                      语音转文字 STT (<code className="text-sky-300">/v1/audio/transcriptions</code>)
+                  <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none">
+                    <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-white">
+                      <Mic className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+                      语音转文字 STT (<code className="font-mono text-sky-600 dark:text-sky-300">/v1/audio/transcriptions</code>)
                     </div>
                     <div>
-                      <label className="mb-1 block text-slate-400">STT 识别模型</label>
-                      <select
-                        value={sttModel}
-                        onChange={(e) => setSttModel(e.target.value)}
-                        className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-1.5 text-white"
-                      >
+                      <label className="mb-1 block text-slate-500 dark:text-slate-400">STT 识别模型</label>
+                      <select value={sttModel} onChange={(e) => setSttModel(e.target.value)} className={selectCls}>
                         <option value="whisper-1">whisper-1 (50 mq/秒)</option>
                       </select>
                     </div>
-                    <label className="flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-slate-700 bg-[#090d16] p-5 text-slate-400 hover:border-indigo-500/60 hover:text-slate-200">
+                    <label className="flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-slate-300 bg-slate-50 p-5 text-slate-500 hover:border-indigo-400 hover:text-slate-700 dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-400 dark:hover:border-indigo-500/60 dark:hover:text-slate-200">
                       <Upload className="h-5 w-5" />
                       <span>{sttFile ? `已选文件：${sttFile.name} (${sttFile.size} B)` : "点击选择本地 .wav / .mp3 音频文件（≤25MB）"}</span>
                       <input
@@ -1051,12 +989,12 @@ export default function PlaygroundPage() {
                       {actionLoading ? "上传转写中..." : "上传 Multipart 执行转写"}
                     </button>
                     {sttResult && (
-                      <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#090d16] p-3">
-                        <div className="flex items-center justify-between text-[11px] text-emerald-300">
+                      <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-[#090d16]">
+                        <div className="flex items-center justify-between text-[11px] text-emerald-700 dark:text-emerald-300">
                           <span>转写文本结果</span>
                           <span className="font-mono">duration: {sttResult.duration ?? "-"}s</span>
                         </div>
-                        <p className="text-slate-100 leading-relaxed">{sttResult.text}</p>
+                        <p className="leading-relaxed text-slate-800 dark:text-slate-100">{sttResult.text}</p>
                       </div>
                     )}
                   </div>
@@ -1065,20 +1003,20 @@ export default function PlaygroundPage() {
             )}
 
             {endpointMode === "embeddings" && (
-              <div className="space-y-4 rounded-xl border border-slate-800 bg-[#0f1624] p-4 text-xs">
+              <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 text-xs shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none">
                 <div>
-                  <label className="mb-1.5 block font-medium text-slate-300">
+                  <label className="mb-1.5 block font-medium text-slate-700 dark:text-slate-300">
                     待向量化文本列表（每行一条，模型：`text-embedding-3-small`）
                   </label>
                   <textarea
                     rows={4}
                     value={embInput}
                     onChange={(e) => setEmbInput(e.target.value)}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] p-3 text-sm text-white outline-none focus:border-indigo-500"
+                    className="w-full rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
                   />
                 </div>
                 <div className="flex items-center justify-between">
-                  {actionError ? <span className="text-rose-300">{actionError}</span> : <span />}
+                  {actionError ? <span className="text-rose-600 dark:text-rose-300">{actionError}</span> : <span />}
                   <button
                     type="button"
                     onClick={() => void handleRunEmbeddings()}
@@ -1090,18 +1028,18 @@ export default function PlaygroundPage() {
                   </button>
                 </div>
                 {embResult && (
-                  <div className="space-y-2 rounded-xl border border-slate-800 bg-[#090d16] p-3.5">
-                    <div className="font-semibold text-emerald-300">
+                  <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-[#090d16]">
+                    <div className="font-semibold text-emerald-700 dark:text-emerald-300">
                       返回 {embResult.data.length} 条向量 · Token 消耗：{embResult.usage?.total_tokens ?? 0}
                     </div>
                     {embResult.data.map((item) => {
                       const vec = Array.isArray(item.embedding) ? item.embedding : [];
                       return (
-                        <div key={item.index} className="rounded border border-slate-800 bg-[#0c121e] p-2.5 font-mono text-[11px] text-slate-300">
+                        <div key={item.index} className="rounded border border-slate-200 bg-white p-2.5 font-mono text-[11px] text-slate-700 dark:border-slate-800 dark:bg-[#0c121e] dark:text-slate-300">
                           <div>
                             #{item.index} · 维度 {vec.length}
                           </div>
-                          <div className="mt-1 truncate text-slate-400">
+                          <div className="mt-1 truncate text-slate-500 dark:text-slate-400">
                             [{vec.slice(0, 8).join(", ")} ...]
                           </div>
                         </div>
@@ -1113,38 +1051,38 @@ export default function PlaygroundPage() {
             )}
 
             {endpointMode === "rerank" && (
-              <div className="space-y-4 rounded-xl border border-slate-800 bg-[#0f1624] p-4 text-xs">
+              <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 text-xs shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none">
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
                   <div className="md:col-span-3">
-                    <label className="mb-1 block font-medium text-slate-300">检索 Query（模型：`bge-reranker-v2-m3`）</label>
+                    <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">检索 Query（模型：`bge-reranker-v2-m3`）</label>
                     <input
                       value={rerankQuery}
                       onChange={(e) => setRerankQuery(e.target.value)}
-                      className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
+                      className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block font-medium text-slate-300">Top N</label>
+                    <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">Top N</label>
                     <input
                       type="number"
                       min={1}
                       value={rerankTopN}
                       onChange={(e) => setRerankTopN(Number(e.target.value))}
-                      className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-sm text-white"
+                      className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
                     />
                   </div>
                 </div>
                 <div>
-                  <label className="mb-1 block font-medium text-slate-300">候选文档列表（每行一条）</label>
+                  <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">候选文档列表（每行一条）</label>
                   <textarea
                     rows={4}
                     value={rerankDocs}
                     onChange={(e) => setRerankDocs(e.target.value)}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] p-3 text-sm text-white outline-none focus:border-indigo-500"
+                    className="w-full rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
                   />
                 </div>
                 <div className="flex items-center justify-between">
-                  {actionError ? <span className="text-rose-300">{actionError}</span> : <span />}
+                  {actionError ? <span className="text-rose-600 dark:text-rose-300">{actionError}</span> : <span />}
                   <button
                     type="button"
                     onClick={() => void handleRunRerank()}
@@ -1156,25 +1094,25 @@ export default function PlaygroundPage() {
                   </button>
                 </div>
                 {rerankResult && (
-                  <div className="space-y-2 rounded-xl border border-slate-800 bg-[#090d16] p-3.5">
-                    <div className="font-semibold text-emerald-300">
+                  <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-[#090d16]">
+                    <div className="font-semibold text-emerald-700 dark:text-emerald-300">
                       重排序结果（按相关性降序）· Token：{rerankResult.usage?.total_tokens ?? 0}
                     </div>
                     {rerankResult.results.map((r) => (
-                      <div key={r.index} className="space-y-1 rounded border border-slate-800 bg-[#0c121e] p-2.5">
-                        <div className="flex items-center justify-between text-slate-200">
-                          <span className="font-mono text-[11px] text-indigo-300">原文档 #{r.index}</span>
-                          <span className="font-semibold text-emerald-300 tabular-nums">
+                      <div key={r.index} className="space-y-1 rounded border border-slate-200 bg-white p-2.5 dark:border-slate-800 dark:bg-[#0c121e]">
+                        <div className="flex items-center justify-between text-slate-800 dark:text-slate-200">
+                          <span className="font-mono text-[11px] text-indigo-600 dark:text-indigo-300">原文档 #{r.index}</span>
+                          <span className="font-semibold text-emerald-600 tabular-nums dark:text-emerald-300">
                             Score: {r.relevance_score.toFixed(4)}
                           </span>
                         </div>
-                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                           <div
                             className="h-full bg-indigo-500"
                             style={{ width: `${Math.min(100, Math.round(r.relevance_score * 100))}%` }}
                           />
                         </div>
-                        <div className="text-slate-300">{typeof r.document === "string" ? r.document : JSON.stringify(r.document)}</div>
+                        <div className="text-slate-700 dark:text-slate-300">{typeof r.document === "string" ? r.document : JSON.stringify(r.document)}</div>
                       </div>
                     ))}
                   </div>
@@ -1185,81 +1123,81 @@ export default function PlaygroundPage() {
 
           {/* Telemetry Sidebar */}
           <div className="space-y-3 lg:col-span-4">
-            <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-4 text-xs">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 text-xs shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none">
               <div className="mb-2.5 flex items-center justify-between">
-                <span className="font-semibold text-white">路由命中与容灾追踪</span>
-                <span className="rounded bg-indigo-500/15 px-2 py-0.5 text-[11px] font-medium text-indigo-300">
+                <span className="font-semibold text-slate-900 dark:text-white">路由命中与容灾追踪</span>
+                <span className="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300">
                   {PHASE_LABELS[telemetry.phase] || telemetry.phase}
                 </span>
               </div>
               <dl className="space-y-2 tabular-nums">
                 <div className="flex justify-between">
-                  <dt className="text-slate-400">请求 ID</dt>
-                  <dd className="font-mono text-[11px] text-slate-200">
+                  <dt className="text-slate-500 dark:text-slate-400">请求 ID</dt>
+                  <dd className="font-mono text-[11px] text-slate-700 dark:text-slate-200">
                     {telemetry.requestId ? `${telemetry.requestId.slice(0, 14)}...` : "-"}
                   </dd>
                 </div>
                 <div className="flex justify-between">
-                  <dt className="text-slate-400">命中渠道</dt>
-                  <dd className="font-medium text-white">
+                  <dt className="text-slate-500 dark:text-slate-400">命中渠道</dt>
+                  <dd className="font-medium text-slate-900 dark:text-white">
                     {telemetry.channelId ? `#${telemetry.channelId} (${telemetry.provider})` : "-"}
                   </dd>
                 </div>
                 <div className="flex justify-between">
-                  <dt className="text-slate-400">容灾重试次数</dt>
-                  <dd className={telemetry.retryCount > 0 ? "font-semibold text-amber-300" : "text-slate-200"}>
+                  <dt className="text-slate-500 dark:text-slate-400">容灾重试次数</dt>
+                  <dd className={telemetry.retryCount > 0 ? "font-semibold text-amber-600 dark:text-amber-300" : "text-slate-700 dark:text-slate-200"}>
                     {telemetry.retryCount}
                   </dd>
                 </div>
               </dl>
             </div>
 
-            <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-4 text-xs">
-              <div className="mb-2.5 font-semibold text-white">延迟与计量单元</div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 text-xs shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none">
+              <div className="mb-2.5 font-semibold text-slate-900 dark:text-white">延迟与计量单元</div>
               <dl className="space-y-2 tabular-nums">
                 <div className="flex justify-between">
-                  <dt className="text-slate-400">TTFT / 响应耗时</dt>
-                  <dd className="font-semibold text-sky-300">{telemetry.ttftMs} ms</dd>
+                  <dt className="text-slate-500 dark:text-slate-400">TTFT / 响应耗时</dt>
+                  <dd className="font-semibold text-sky-600 dark:text-sky-300">{telemetry.ttftMs} ms</dd>
                 </div>
                 <div className="flex justify-between">
-                  <dt className="text-slate-400">TPOT（逐字延迟）</dt>
-                  <dd className="text-slate-200">{telemetry.tpotMs} ms/tok</dd>
+                  <dt className="text-slate-500 dark:text-slate-400">TPOT（逐字延迟）</dt>
+                  <dd className="text-slate-700 dark:text-slate-200">{telemetry.tpotMs} ms/tok</dd>
                 </div>
                 <div className="flex justify-between">
-                  <dt className="text-slate-400">端到端总耗时</dt>
-                  <dd className="text-slate-200">{telemetry.totalElapsedMs} ms</dd>
+                  <dt className="text-slate-500 dark:text-slate-400">端到端总耗时</dt>
+                  <dd className="text-slate-700 dark:text-slate-200">{telemetry.totalElapsedMs} ms</dd>
                 </div>
-                <div className="flex justify-between border-t border-slate-800 pt-2">
-                  <dt className="text-slate-400">输入 + 输出计量</dt>
-                  <dd className="font-medium text-white">
+                <div className="flex justify-between border-t border-slate-200 pt-2 dark:border-slate-800">
+                  <dt className="text-slate-500 dark:text-slate-400">输入 + 输出计量</dt>
+                  <dd className="font-medium text-slate-900 dark:text-white">
                     {telemetry.promptTokens} + {telemetry.completionTokens} = {telemetry.totalTokens || telemetry.promptTokens + telemetry.completionTokens}
                   </dd>
                 </div>
               </dl>
             </div>
 
-            <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-4 text-xs">
-              <div className="mb-2.5 font-semibold text-white">两阶段配额生命周期</div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 text-xs shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none">
+              <div className="mb-2.5 font-semibold text-slate-900 dark:text-white">两阶段配额生命周期</div>
               <div className="space-y-2 tabular-nums">
-                <div className="flex items-center justify-between rounded-lg bg-[#090d16] px-3 py-2">
-                  <span className="text-slate-400">1. Lua 预冻结</span>
-                  <span className="font-medium text-amber-300">{formatMicroQuota(telemetry.reservedQuota)}</span>
+                <div className="flex items-center justify-between rounded-lg border border-slate-200/70 bg-slate-50 px-3 py-2 dark:border-0 dark:bg-[#090d16]">
+                  <span className="text-slate-600 dark:text-slate-400">1. Lua 预冻结</span>
+                  <span className="font-medium text-amber-600 dark:text-amber-300">{formatMicroQuota(telemetry.reservedQuota)}</span>
                 </div>
-                <div className="flex items-center justify-between rounded-lg bg-[#090d16] px-3 py-2">
-                  <span className="text-slate-400">2. Lua 实时结算</span>
-                  <span className="font-medium text-rose-300">
+                <div className="flex items-center justify-between rounded-lg border border-slate-200/70 bg-slate-50 px-3 py-2 dark:border-0 dark:bg-[#090d16]">
+                  <span className="text-slate-600 dark:text-slate-400">2. Lua 实时结算</span>
+                  <span className="font-medium text-rose-600 dark:text-rose-300">
                     {telemetry.settledQuota > 0 ? `-${formatMicroQuota(telemetry.settledQuota)}` : "-"}
                   </span>
                 </div>
-                <div className="flex items-center justify-between rounded-lg bg-[#090d16] px-3 py-2">
-                  <span className="text-slate-400">3. 余量退还</span>
-                  <span className="font-medium text-emerald-300">
+                <div className="flex items-center justify-between rounded-lg border border-slate-200/70 bg-slate-50 px-3 py-2 dark:border-0 dark:bg-[#090d16]">
+                  <span className="text-slate-600 dark:text-slate-400">3. 余量退还</span>
+                  <span className="font-medium text-emerald-600 dark:text-emerald-300">
                     {telemetry.refundedQuota > 0 ? `+${formatMicroQuota(telemetry.refundedQuota)}` : "-"}
                   </span>
                 </div>
               </div>
               {telemetry.errorMessage && (
-                <div className="mt-3 flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-rose-300">
+                <div className="mt-3 flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                   <span>{telemetry.errorMessage}</span>
                 </div>

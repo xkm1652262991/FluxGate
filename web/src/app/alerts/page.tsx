@@ -166,11 +166,11 @@ export default function AlertsPage() {
       <div className="space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h1 className="flex items-center gap-2 text-2xl font-semibold tracking-tight text-white">
-              <BellRing className="h-6 w-6 text-indigo-400" />
+            <h1 className="flex items-center gap-2 text-2xl font-semibold tracking-tight text-slate-900 dark:text-white">
+              <BellRing className="h-6 w-6 text-indigo-600 dark:text-indigo-400" />
               Prometheus 指标与主动告警中心
             </h1>
-            <p className="text-sm text-slate-400">
+            <p className="text-sm text-slate-500 dark:text-slate-400">
               内置熔断/错误率/预算预警巡检（带冷却防风暴去重）、飞书/钉钉/企业微信 Webhook 推送与 /metrics 暴露
             </p>
           </div>
@@ -182,7 +182,7 @@ export default function AlertsPage() {
                 setShowMetrics(next);
                 if (next) void loadMetricsPreview();
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-200 bg-cyan-50 px-3 py-2 text-xs font-medium text-cyan-800 hover:bg-cyan-100 dark:border-cyan-500/40 dark:bg-cyan-500/10 dark:text-cyan-200 dark:hover:bg-cyan-500/20"
             >
               <Activity className="h-3.5 w-3.5" />
               {showMetrics ? "收起 /metrics 预览" : "Prometheus /metrics 接入"}
@@ -191,7 +191,7 @@ export default function AlertsPage() {
               type="button"
               disabled={busy}
               onClick={() => void handleEvaluateNow()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/25"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
               立即巡检评估
@@ -199,7 +199,7 @@ export default function AlertsPage() {
             <button
               type="button"
               onClick={() => setModal({ ...EMPTY_RULE_MODAL, open: true })}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-500"
             >
               <Plus className="h-4 w-4" />
               新建告警规则
@@ -209,70 +209,70 @@ export default function AlertsPage() {
 
         {/* Summary KPI Cards */}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
-          <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-4">
-            <div className="text-xs text-slate-400">已启用规则 / 总规则</div>
-            <div className="mt-1.5 text-2xl font-semibold text-white tabular-nums">
+          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none">
+            <div className="text-xs text-slate-500 dark:text-slate-400">已启用规则 / 总规则</div>
+            <div className="mt-1.5 text-2xl font-semibold text-slate-900 tabular-nums dark:text-white">
               {enabledRules} / {rules.length}
             </div>
           </div>
-          <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-4">
-            <div className="text-xs text-slate-400">累计告警事件数</div>
-            <div className="mt-1.5 text-2xl font-semibold text-indigo-300 tabular-nums">{events.length}</div>
+          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none">
+            <div className="text-xs text-slate-500 dark:text-slate-400">累计告警事件数</div>
+            <div className="mt-1.5 text-2xl font-semibold text-indigo-600 tabular-nums dark:text-indigo-300">{events.length}</div>
           </div>
-          <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-4">
-            <div className="text-xs text-slate-400">严重告警 (Critical)</div>
-            <div className="mt-1.5 text-2xl font-semibold text-rose-300 tabular-nums">{criticalCount}</div>
+          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none">
+            <div className="text-xs text-slate-500 dark:text-slate-400">严重告警 (Critical)</div>
+            <div className="mt-1.5 text-2xl font-semibold text-rose-600 tabular-nums dark:text-rose-300">{criticalCount}</div>
           </div>
-          <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-4">
-            <div className="text-xs text-slate-400">Prometheus 抓取端点</div>
-            <div className="mt-1.5 font-mono text-sm font-semibold text-emerald-300">GET /metrics</div>
+          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#0f1624] dark:shadow-none">
+            <div className="text-xs text-slate-500 dark:text-slate-400">Prometheus 抓取端点</div>
+            <div className="mt-1.5 font-mono text-sm font-semibold text-emerald-700 dark:text-emerald-300">GET /metrics</div>
             <div className="mt-0.5 text-[11px] text-slate-500">15 秒巡检周期 · 冷却去重</div>
           </div>
         </div>
 
         {notice && (
-          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">
             {notice}
           </div>
         )}
         {error && (
-          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+          <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
             {error}
           </div>
         )}
 
         {/* Collapsible Prometheus Metrics Panel */}
         {showMetrics && (
-          <div className="space-y-3 rounded-xl border border-cyan-500/30 bg-[#0c1322] p-4 text-xs">
+          <div className="space-y-3 rounded-xl border border-cyan-200 bg-cyan-50/50 p-4 text-xs dark:border-cyan-500/30 dark:bg-[#0c1322]">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="font-semibold text-cyan-200">Prometheus Scrape 配置示例（prometheus.yml）</div>
+              <div className="font-semibold text-cyan-900 dark:text-cyan-200">Prometheus Scrape 配置示例（prometheus.yml）</div>
               <button
                 type="button"
                 onClick={() => void loadMetricsPreview()}
-                className="rounded border border-cyan-500/30 px-2.5 py-1 text-[11px] text-cyan-200 hover:bg-cyan-500/10"
+                className="rounded border border-cyan-300 bg-white px-2.5 py-1 text-[11px] text-cyan-800 hover:bg-cyan-50 dark:border-cyan-500/30 dark:bg-transparent dark:text-cyan-200 dark:hover:bg-cyan-500/10"
               >
                 重新抓取 /metrics
               </button>
             </div>
-            <pre className="overflow-x-auto rounded-lg bg-[#090d16] p-3 font-mono text-[11px] text-slate-300">
+            <pre className="overflow-x-auto rounded-lg border border-slate-200 bg-white p-3 font-mono text-[11px] text-slate-800 dark:border-0 dark:bg-[#090d16] dark:text-slate-300">
               {`scrape_configs:\n  - job_name: 'fluxgate'\n    scrape_interval: 15s\n    static_configs:\n      - targets: ['127.0.0.1:8080']`}
             </pre>
-            <div className="font-semibold text-slate-300">实时样本输出（GET http://127.0.0.1:8080/metrics）</div>
-            <pre className="max-h-64 overflow-auto rounded-lg bg-[#090d16] p-3 font-mono text-[11px] text-emerald-200/90">
+            <div className="font-semibold text-slate-700 dark:text-slate-300">实时样本输出（GET http://127.0.0.1:8080/metrics）</div>
+            <pre className="max-h-64 overflow-auto rounded-lg border border-slate-200 bg-white p-3 font-mono text-[11px] text-emerald-800 dark:border-0 dark:bg-[#090d16] dark:text-emerald-200/90">
               {metricsText || "加载中..."}
             </pre>
           </div>
         )}
 
         {/* Alert Rules Table */}
-        <div className="rounded-xl border border-slate-800/80 bg-[#0f1624]">
-          <div className="flex items-center gap-2 border-b border-slate-800/80 px-4 py-3 text-sm font-semibold text-white">
-            <ShieldAlert className="h-4 w-4 text-amber-400" />
+        <div className="rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-800/80 dark:bg-[#0f1624] dark:shadow-none">
+          <div className="flex items-center gap-2 border-b border-slate-200 px-4 py-3 text-sm font-semibold text-slate-900 dark:border-slate-800/80 dark:text-white">
+            <ShieldAlert className="h-4 w-4 text-amber-500 dark:text-amber-400" />
             监控告警规则列表
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800/80 text-slate-400">
+              <thead className="border-b border-slate-200 bg-slate-50/70 text-slate-500 dark:border-slate-800/80 dark:bg-transparent dark:text-slate-400">
                 <tr>
                   <th className="px-4 py-2.5 font-medium">规则名称</th>
                   <th className="px-4 py-2.5 font-medium">检测类型 / 触发阈值</th>
@@ -282,17 +282,17 @@ export default function AlertsPage() {
                   <th className="px-4 py-2.5 text-right font-medium">操作</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/60 tabular-nums">
+              <tbody className="divide-y divide-slate-200 tabular-nums dark:divide-slate-800/60">
                 {rules.map((r) => (
-                  <tr key={r.id} className="hover:bg-slate-800/30">
-                    <td className="px-4 py-3 font-medium text-white">#{r.id} {r.name}</td>
-                    <td className="px-4 py-3 text-slate-300">
+                  <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                    <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">#{r.id} {r.name}</td>
+                    <td className="px-4 py-3 text-slate-700 dark:text-slate-300">
                       {ruleTypeLabel(r.rule_type)} · 阈值{" "}
-                      <span className="font-semibold text-amber-300">{r.threshold_value}</span>
+                      <span className="font-semibold text-amber-700 dark:text-amber-300">{r.threshold_value}</span>
                     </td>
-                    <td className="px-4 py-3 text-slate-400">{r.cooldown_sec}s</td>
+                    <td className="px-4 py-3 text-slate-500 dark:text-slate-400">{r.cooldown_sec}s</td>
                     <td className="px-4 py-3">
-                      <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-200">
+                      <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-200">
                         {webhookLabel(r.webhook_type)}
                       </span>
                       <div className="mt-1 max-w-xs truncate font-mono text-[10px] text-slate-500">
@@ -308,8 +308,8 @@ export default function AlertsPage() {
                         }}
                         className={`rounded px-2 py-0.5 font-medium ${
                           r.enabled
-                            ? "bg-emerald-500/15 text-emerald-300"
-                            : "bg-slate-800 text-slate-400"
+                            ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-0"
+                            : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
                         }`}
                       >
                         {r.enabled ? "运行中" : "已暂停"}
@@ -320,7 +320,7 @@ export default function AlertsPage() {
                         <button
                           type="button"
                           onClick={() => void handleTestWebhook(r)}
-                          className="inline-flex items-center gap-1 rounded border border-cyan-500/30 px-2 py-1 text-[11px] text-cyan-200 hover:bg-cyan-500/15"
+                          className="inline-flex items-center gap-1 rounded border border-cyan-200 bg-cyan-50 px-2 py-1 text-[11px] text-cyan-700 hover:bg-cyan-100 dark:border-cyan-500/30 dark:bg-transparent dark:text-cyan-200 dark:hover:bg-cyan-500/15"
                         >
                           <Send className="h-3 w-3" />
                           测试推送
@@ -340,7 +340,7 @@ export default function AlertsPage() {
                               enabled: r.enabled,
                             })
                           }
-                          className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                          className="rounded border border-slate-200 px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                         >
                           编辑
                         </button>
@@ -350,7 +350,7 @@ export default function AlertsPage() {
                             await deleteAlertRule(r.id);
                             await loadAll();
                           }}
-                          className="rounded border border-rose-500/30 p-1 text-rose-300 hover:bg-rose-500/15"
+                          className="rounded border border-rose-200 p-1 text-rose-600 hover:bg-rose-50 dark:border-rose-500/30 dark:text-rose-300 dark:hover:bg-rose-500/15"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -364,13 +364,13 @@ export default function AlertsPage() {
         </div>
 
         {/* Alert Event Feed */}
-        <div className="rounded-xl border border-slate-800/80 bg-[#0f1624]">
-          <div className="border-b border-slate-800/80 px-4 py-3 text-sm font-semibold text-white">
+        <div className="rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-800/80 dark:bg-[#0f1624] dark:shadow-none">
+          <div className="border-b border-slate-200 px-4 py-3 text-sm font-semibold text-slate-900 dark:border-slate-800/80 dark:text-white">
             最近告警触发记录 ({events.length})
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800/80 text-slate-400">
+              <thead className="border-b border-slate-200 bg-slate-50/70 text-slate-500 dark:border-slate-800/80 dark:bg-transparent dark:text-slate-400">
                 <tr>
                   <th className="px-4 py-2.5 font-medium">触发时间</th>
                   <th className="px-4 py-2.5 font-medium">级别</th>
@@ -378,7 +378,7 @@ export default function AlertsPage() {
                   <th className="px-4 py-2.5 font-medium">Webhook 投递</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/60 tabular-nums">
+              <tbody className="divide-y divide-slate-200 tabular-nums dark:divide-slate-800/60">
                 {events.length === 0 ? (
                   <tr>
                     <td colSpan={4} className="px-4 py-8 text-center text-slate-500">
@@ -387,35 +387,35 @@ export default function AlertsPage() {
                   </tr>
                 ) : (
                   events.map((ev) => (
-                    <tr key={ev.id} className="hover:bg-slate-800/30">
-                      <td className="whitespace-nowrap px-4 py-2.5 text-slate-400">
+                    <tr key={ev.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                      <td className="whitespace-nowrap px-4 py-2.5 text-slate-500 dark:text-slate-400">
                         {formatDateTime(ev.created_at)}
                       </td>
                       <td className="px-4 py-2.5">
                         <span
                           className={`rounded px-2 py-0.5 font-semibold uppercase ${
                             ev.severity === "critical"
-                              ? "bg-rose-500/15 text-rose-300"
+                              ? "bg-rose-50 text-rose-700 ring-1 ring-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-0"
                               : ev.severity === "warning"
-                                ? "bg-amber-500/15 text-amber-300"
-                                : "bg-cyan-500/15 text-cyan-300"
+                                ? "bg-amber-50 text-amber-700 ring-1 ring-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-0"
+                                : "bg-cyan-50 text-cyan-700 ring-1 ring-cyan-200 dark:bg-cyan-500/15 dark:text-cyan-300 dark:ring-0"
                           }`}
                         >
                           {ev.severity}
                         </span>
                       </td>
                       <td className="px-4 py-2.5">
-                        <div className="font-medium text-white">{ev.title}</div>
-                        <div className="mt-0.5 text-slate-400">{ev.message}</div>
+                        <div className="font-medium text-slate-900 dark:text-white">{ev.title}</div>
+                        <div className="mt-0.5 text-slate-500 dark:text-slate-400">{ev.message}</div>
                       </td>
                       <td className="px-4 py-2.5">
                         <span
                           className={`rounded px-2 py-0.5 font-medium ${
                             ev.webhook_status === "sent"
-                              ? "bg-emerald-500/15 text-emerald-300"
+                              ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-0"
                               : ev.webhook_status === "failed"
-                                ? "bg-rose-500/15 text-rose-300"
-                                : "bg-slate-800 text-slate-400"
+                                ? "bg-rose-50 text-rose-700 ring-1 ring-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-0"
+                                : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
                           }`}
                         >
                           {ev.webhook_status === "sent"
@@ -425,7 +425,7 @@ export default function AlertsPage() {
                               : "未配URL跳过"}
                         </span>
                         {ev.webhook_error && (
-                          <div className="mt-0.5 max-w-xs truncate font-mono text-[10px] text-rose-300">
+                          <div className="mt-0.5 max-w-xs truncate font-mono text-[10px] text-rose-600 dark:text-rose-300">
                             {ev.webhook_error}
                           </div>
                         )}
@@ -441,40 +441,40 @@ export default function AlertsPage() {
 
       {/* Create/Edit Rule Modal */}
       {modal.open && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
-          <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-[#0f1624] p-6">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 px-4 backdrop-blur-xs dark:bg-black/70">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-[#0f1624]">
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-white">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
                 {modal.id ? "编辑告警规则" : "新建监控告警规则"}
               </h2>
               <button
                 type="button"
                 onClick={() => setModal(EMPTY_RULE_MODAL)}
-                className="text-slate-400 hover:text-white"
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-white"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
             <form onSubmit={handleSaveRule} className="space-y-3 text-xs">
               <div>
-                <label className="mb-1 block text-slate-300">规则名称</label>
+                <label className="mb-1 block text-slate-700 dark:text-slate-300">规则名称</label>
                 <input
                   required
                   value={modal.name}
                   onChange={(e) => setModal((m) => ({ ...m, name: e.target.value }))}
                   placeholder="例如：生产 OpenAI 渠道熔断通知"
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
+                  className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-white dark:focus:bg-[#090d16]"
                 />
               </div>
               <div className="grid grid-cols-3 gap-2">
                 <div>
-                  <label className="mb-1 block text-slate-300">规则类型</label>
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">规则类型</label>
                   <select
                     value={modal.rule_type}
                     onChange={(e) =>
                       setModal((m) => ({ ...m, rule_type: e.target.value as RuleModalState["rule_type"] }))
                     }
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
+                    className="w-full rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-2 text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
                   >
                     <option value="breaker_open">渠道熔断隔离</option>
                     <option value="error_rate">5xx 错误率 (%)</option>
@@ -482,33 +482,33 @@ export default function AlertsPage() {
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-300">触发阈值</label>
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">触发阈值</label>
                   <input
                     type="number"
                     value={modal.threshold_value}
                     onChange={(e) => setModal((m) => ({ ...m, threshold_value: Number(e.target.value) }))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
+                    className="w-full rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-2 text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-300">冷却时间 (秒)</label>
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">冷却时间 (秒)</label>
                   <input
                     type="number"
                     value={modal.cooldown_sec}
                     onChange={(e) => setModal((m) => ({ ...m, cooldown_sec: Number(e.target.value) }))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
+                    className="w-full rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-2 text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
                   />
                 </div>
               </div>
               <div className="grid grid-cols-3 gap-2">
                 <div>
-                  <label className="mb-1 block text-slate-300">Webhook 协议</label>
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">Webhook 协议</label>
                   <select
                     value={modal.webhook_type}
                     onChange={(e) =>
                       setModal((m) => ({ ...m, webhook_type: e.target.value as RuleModalState["webhook_type"] }))
                     }
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
+                    className="w-full rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-2 text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
                   >
                     <option value="feishu">飞书机器人</option>
                     <option value="dingtalk">钉钉机器人</option>
@@ -517,21 +517,21 @@ export default function AlertsPage() {
                   </select>
                 </div>
                 <div className="col-span-2">
-                  <label className="mb-1 block text-slate-300">Webhook 回调 URL（留空仅记录控制台）</label>
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">Webhook 回调 URL（留空仅记录控制台）</label>
                   <input
                     value={modal.webhook_url}
                     onChange={(e) => setModal((m) => ({ ...m, webhook_url: e.target.value }))}
                     placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 font-mono text-white"
+                    className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 font-mono text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
                   />
                 </div>
               </div>
-              <label className="inline-flex items-center gap-2 pt-1 text-slate-300">
+              <label className="inline-flex items-center gap-2 pt-1 text-slate-700 dark:text-slate-300">
                 <input
                   type="checkbox"
                   checked={modal.enabled}
                   onChange={(e) => setModal((m) => ({ ...m, enabled: e.target.checked }))}
-                  className="rounded border-slate-600 bg-slate-900 text-indigo-500"
+                  className="rounded border-slate-300 text-indigo-600 dark:border-slate-600 dark:bg-slate-900 dark:text-indigo-500"
                 />
                 启用该规则自动巡检
               </label>
@@ -539,7 +539,7 @@ export default function AlertsPage() {
                 <button
                   type="button"
                   onClick={() => setModal(EMPTY_RULE_MODAL)}
-                  className="rounded-lg border border-slate-700 px-4 py-2 text-slate-300"
+                  className="rounded-lg border border-slate-200 px-4 py-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                 >
                   取消
                 </button>

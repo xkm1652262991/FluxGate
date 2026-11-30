@@ -266,13 +266,16 @@ export default function TenantsPage() {
       ? Math.min(100, (tenantBudgetUsed / activeTenant.budget_limit_quota) * 100)
       : 0;
 
+  const inputCls =
+    "w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-slate-900 outline-none focus:border-indigo-500 focus:bg-white disabled:opacity-40 dark:border-slate-700 dark:bg-[#090d16] dark:text-white dark:focus:bg-[#090d16]";
+
   return (
     <AppShell>
       <div className="space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-white">企业租户与分布式配额账本</h1>
-            <p className="text-sm text-slate-400">
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-white">企业租户与分布式配额账本</h1>
+            <p className="text-sm text-slate-500 dark:text-slate-400">
               实时对照 Redis 热余额、流式预冻结金额、自动清零周期预算与数据库不可变结算账本
             </p>
           </div>
@@ -280,7 +283,7 @@ export default function TenantsPage() {
             <select
               value={selectedTenantId}
               onChange={(e) => setSelectedTenantId(Number(e.target.value))}
-              className="rounded-lg border border-slate-700 bg-[#0f1624] px-3 py-2 text-xs font-medium text-white"
+              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-900 shadow-sm outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#0f1624] dark:text-white dark:shadow-none"
             >
               {tenants.map((t) => (
                 <option key={t.id} value={t.id}>
@@ -291,7 +294,7 @@ export default function TenantsPage() {
             <button
               type="button"
               onClick={openEditTenantModal}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-2 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-200 dark:hover:bg-indigo-500/25"
             >
               <CalendarClock className="h-3.5 w-3.5" />
               预算设置
@@ -299,7 +302,7 @@ export default function TenantsPage() {
             <button
               type="button"
               onClick={() => setShowGrant(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-200 dark:hover:bg-emerald-500/25"
             >
               <Coins className="h-3.5 w-3.5" />
               授信充值
@@ -307,7 +310,7 @@ export default function TenantsPage() {
             <button
               type="button"
               onClick={() => setShowNewTenant(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0f1624] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#0f1624] dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <Plus className="h-3.5 w-3.5" />
               新建租户
@@ -316,7 +319,7 @@ export default function TenantsPage() {
         </div>
 
         {error && (
-          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+          <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
             {error}
           </div>
         )}
@@ -324,25 +327,25 @@ export default function TenantsPage() {
         {/* Four-Card Quota & Periodic Budget Banner */}
         {activeTenant && (
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
-            <div className="rounded-xl border border-slate-800/80 bg-[#0f1624] p-4">
-              <div className="flex items-center justify-between text-xs text-slate-400">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800/80 dark:bg-[#0f1624] dark:shadow-none">
+              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                 <span>Redis 实时可用余额</span>
-                <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] text-indigo-300">
+                <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300">
                   {activeTenant.runtime_available !== undefined ? "Lua 热缓存" : "冷态（镜像库）"}
                 </span>
               </div>
-              <div className="mt-2 text-2xl font-semibold text-white tabular-nums">{formatUSD(redisAvail)}</div>
+              <div className="mt-2 text-2xl font-semibold text-slate-900 tabular-nums dark:text-white">{formatUSD(redisAvail)}</div>
               <div className="mt-1 text-xs text-slate-500 tabular-nums">{formatMicroQuota(redisAvail)}</div>
             </div>
 
-            <div className="rounded-xl border border-slate-800/80 bg-[#0f1624] p-4">
-              <div className="flex items-center justify-between text-xs text-slate-400">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800/80 dark:bg-[#0f1624] dark:shadow-none">
+              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                 <span>Redis 流式预冻结中</span>
-                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
                   两阶段 Reserve
                 </span>
               </div>
-              <div className="mt-2 text-2xl font-semibold text-amber-300 tabular-nums">
+              <div className="mt-2 text-2xl font-semibold text-amber-600 tabular-nums dark:text-amber-300">
                 {formatMicroQuota(redisFrozen)}
               </div>
               <div className="mt-1 text-xs text-slate-500 tabular-nums">
@@ -350,25 +353,25 @@ export default function TenantsPage() {
               </div>
             </div>
 
-            <div className="rounded-xl border border-slate-800/80 bg-[#0f1624] p-4">
-              <div className="flex items-center justify-between text-xs text-slate-400">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800/80 dark:bg-[#0f1624] dark:shadow-none">
+              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                 <span>数据库已结算账本</span>
-                <span className="text-xs text-slate-400 tabular-nums">已消耗 {usedPct.toFixed(2)}%</span>
+                <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">已消耗 {usedPct.toFixed(2)}%</span>
               </div>
-              <div className="mt-2 text-xl font-semibold text-emerald-300 tabular-nums">
+              <div className="mt-2 text-xl font-semibold text-emerald-600 tabular-nums dark:text-emerald-300">
                 {formatUSD(activeTenant.used_quota)} / {formatUSD(activeTenant.total_quota)}
               </div>
-              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                 <div className="h-full bg-emerald-500" style={{ width: `${usedPct}%` }} />
               </div>
             </div>
 
-            <div className="rounded-xl border border-slate-800/80 bg-[#0f1624] p-4">
-              <div className="flex items-center justify-between text-xs text-slate-400">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800/80 dark:bg-[#0f1624] dark:shadow-none">
+              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                 <span>周期预算管控（自动清零）</span>
                 <span
                   className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                    tenantBudgetEnabled ? "bg-cyan-500/15 text-cyan-300" : "bg-slate-800 text-slate-400"
+                    tenantBudgetEnabled ? "bg-cyan-50 text-cyan-700 dark:bg-cyan-500/15 dark:text-cyan-300" : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
                   }`}
                 >
                   {budgetPeriodLabel(activeTenant.budget_period)}
@@ -376,17 +379,17 @@ export default function TenantsPage() {
               </div>
               {tenantBudgetEnabled ? (
                 <>
-                  <div className="mt-2 text-xl font-semibold text-cyan-200 tabular-nums">
+                  <div className="mt-2 text-xl font-semibold text-cyan-700 tabular-nums dark:text-cyan-200">
                     {formatUSD(tenantBudgetUsed)} / {formatUSD(activeTenant.budget_limit_quota)}
                   </div>
-                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                     <div
                       className={`h-full transition-all ${
                         tenantBudgetPct >= 95
                           ? "bg-rose-500"
                           : tenantBudgetPct >= 80
-                            ? "bg-amber-400"
-                            : "bg-cyan-400"
+                            ? "bg-amber-500 dark:bg-amber-400"
+                            : "bg-cyan-500 dark:bg-cyan-400"
                       }`}
                       style={{ width: `${tenantBudgetPct}%` }}
                     />
@@ -400,11 +403,11 @@ export default function TenantsPage() {
                 </>
               ) : (
                 <>
-                  <div className="mt-2 text-sm font-medium text-slate-400">仅受总授信余额约束</div>
+                  <div className="mt-2 text-sm font-medium text-slate-500 dark:text-slate-400">仅受总授信余额约束</div>
                   <button
                     type="button"
                     onClick={openEditTenantModal}
-                    className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-indigo-300 hover:text-indigo-200"
+                    className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-500 dark:text-indigo-300 dark:hover:text-indigo-200"
                   >
                     <CalendarClock className="h-3.5 w-3.5" />
                     立即开启日/月自动预算重置 →
@@ -416,12 +419,12 @@ export default function TenantsPage() {
         )}
 
         {revealedKey && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs dark:border-emerald-500/40 dark:bg-emerald-500/10">
             <div>
-              <div className="font-semibold text-emerald-200">
+              <div className="font-semibold text-emerald-800 dark:text-emerald-200">
                 新 API 密钥已签发（请立即复制 —— 服务端仅存 SHA-256 哈希）：
               </div>
-              <code className="mt-1 block font-mono text-sm text-white">{revealedKey}</code>
+              <code className="mt-1 block font-mono text-sm text-slate-900 dark:text-white">{revealedKey}</code>
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -431,7 +434,7 @@ export default function TenantsPage() {
                   setCopied(true);
                   setTimeout(() => setCopied(false), 1500);
                 }}
-                className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/30 bg-slate-900 px-3 py-1.5 text-emerald-200 hover:bg-slate-800"
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-emerald-700 hover:bg-emerald-100/60 dark:border-emerald-400/30 dark:bg-slate-900 dark:text-emerald-200 dark:hover:bg-slate-800"
               >
                 {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                 {copied ? "已复制" : "复制密钥"}
@@ -452,10 +455,10 @@ export default function TenantsPage() {
         )}
 
         {/* API Keys Section */}
-        <div className="rounded-xl border border-slate-800/80 bg-[#0f1624]">
-          <div className="flex items-center justify-between border-b border-slate-800/80 px-4 py-3">
-            <div className="flex items-center gap-2 text-sm font-semibold text-white">
-              <KeyRound className="h-4 w-4 text-indigo-400" />
+        <div className="rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-800/80 dark:bg-[#0f1624] dark:shadow-none">
+          <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800/80">
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
+              <KeyRound className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
               客户端 API 密钥
             </div>
             <button
@@ -469,7 +472,7 @@ export default function TenantsPage() {
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800/80 text-slate-400">
+              <thead className="border-b border-slate-200 bg-slate-50/70 text-slate-500 dark:border-slate-800/80 dark:bg-transparent dark:text-slate-400">
                 <tr>
                   <th className="px-4 py-2.5 font-medium">名称 / 前缀</th>
                   <th className="px-4 py-2.5 font-medium">状态</th>
@@ -479,7 +482,7 @@ export default function TenantsPage() {
                   <th className="px-4 py-2.5 text-right font-medium">操作</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/60 tabular-nums">
+              <tbody className="divide-y divide-slate-200 tabular-nums dark:divide-slate-800/60">
                 {keys.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
@@ -492,47 +495,47 @@ export default function TenantsPage() {
                     const kbUsed = (k.runtime_budget_used ?? k.budget_used_quota ?? 0) + (k.runtime_budget_frozen ?? 0);
                     const kbPct = kbEnabled ? Math.min(100, (kbUsed / k.budget_limit_quota) * 100) : 0;
                     return (
-                      <tr key={k.id} className="hover:bg-slate-800/30">
+                      <tr key={k.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
                         <td className="px-4 py-2.5">
-                          <div className="font-medium text-white">{k.name}</div>
-                          <div className="font-mono text-[11px] text-slate-400">{k.key_prefix}••••••••</div>
+                          <div className="font-medium text-slate-900 dark:text-white">{k.name}</div>
+                          <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">{k.key_prefix}••••••••</div>
                         </td>
                         <td className="px-4 py-2.5">
                           <span
                             className={`rounded px-2 py-0.5 font-medium ${
                               k.status === 1
-                                ? "bg-emerald-500/15 text-emerald-300"
-                                : "bg-rose-500/15 text-rose-300"
+                                ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-0"
+                                : "bg-rose-50 text-rose-700 ring-1 ring-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-0"
                             }`}
                           >
                             {k.status === 1 ? "启用" : "停用"}
                           </span>
                         </td>
-                        <td className="px-4 py-2.5 text-slate-300">
+                        <td className="px-4 py-2.5 text-slate-700 dark:text-slate-300">
                           {formatNumber(k.rpm_limit)} / {formatNumber(k.tpm_limit)} / {k.max_inflight}
                         </td>
-                        <td className="px-4 py-2.5 text-slate-300">
+                        <td className="px-4 py-2.5 text-slate-700 dark:text-slate-300">
                           {formatMicroQuota(k.used_quota)} /{" "}
                           {k.quota_limit < 0 ? "共享租户池" : formatMicroQuota(k.quota_limit)}
                         </td>
                         <td className="px-4 py-2.5">
                           {kbEnabled ? (
                             <div className="min-w-[160px]">
-                              <div className="flex items-center justify-between text-[11px] text-cyan-200">
+                              <div className="flex items-center justify-between text-[11px] text-cyan-700 dark:text-cyan-200">
                                 <span>{budgetPeriodLabel(k.budget_period)}</span>
                                 <span>
                                   {formatUSD(kbUsed)} / {formatUSD(k.budget_limit_quota)}
                                 </span>
                               </div>
-                              <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-slate-800">
+                              <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                                 <div
-                                  className={`h-full ${kbPct >= 90 ? "bg-rose-500" : "bg-cyan-400"}`}
+                                  className={`h-full ${kbPct >= 90 ? "bg-rose-500" : "bg-cyan-500 dark:bg-cyan-400"}`}
                                   style={{ width: `${kbPct}%` }}
                                 />
                               </div>
                             </div>
                           ) : (
-                            <span className="text-slate-500">无限制</span>
+                            <span className="text-slate-400 dark:text-slate-500">无限制</span>
                           )}
                         </td>
                         <td className="px-4 py-2.5 text-right">
@@ -540,7 +543,7 @@ export default function TenantsPage() {
                             <button
                               type="button"
                               onClick={() => openEditKeyModal(k)}
-                              className="inline-flex items-center gap-1 rounded border border-indigo-500/30 px-2 py-1 text-[11px] text-indigo-300 hover:bg-indigo-500/15"
+                              className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/30 dark:bg-transparent dark:text-indigo-300 dark:hover:bg-indigo-500/15"
                             >
                               <SlidersHorizontal className="h-3 w-3" />
                               预算
@@ -551,7 +554,7 @@ export default function TenantsPage() {
                                 await updateAPIKey(k.id, { status: k.status === 1 ? 2 : 1 });
                                 await loadAll();
                               }}
-                              className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                              className="rounded border border-slate-200 px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                             >
                               {k.status === 1 ? "停用" : "启用"}
                             </button>
@@ -561,7 +564,7 @@ export default function TenantsPage() {
                                 await deleteAPIKey(k.id);
                                 await loadAll();
                               }}
-                              className="rounded border border-rose-500/30 p-1 text-rose-300 hover:bg-rose-500/15"
+                              className="rounded border border-rose-200 p-1 text-rose-600 hover:bg-rose-50 dark:border-rose-500/30 dark:text-rose-300 dark:hover:bg-rose-500/15"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -577,13 +580,13 @@ export default function TenantsPage() {
         </div>
 
         {/* Ledger vs Audit Logs Tabs */}
-        <div className="rounded-xl border border-slate-800/80 bg-[#0f1624]">
-          <div className="flex items-center gap-2 border-b border-slate-800/80 px-4 py-2.5">
+        <div className="rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-800/80 dark:bg-[#0f1624] dark:shadow-none">
+          <div className="flex items-center gap-2 border-b border-slate-200 px-4 py-2.5 dark:border-slate-800/80">
             <button
               type="button"
               onClick={() => setTab("ledger")}
               className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
-                tab === "ledger" ? "bg-indigo-500/20 text-indigo-300" : "text-slate-400 hover:text-slate-200"
+                tab === "ledger" ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300" : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
               }`}
             >
               不可变资金流水 ({ledger.length})
@@ -592,7 +595,7 @@ export default function TenantsPage() {
               type="button"
               onClick={() => setTab("logs")}
               className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
-                tab === "logs" ? "bg-indigo-500/20 text-indigo-300" : "text-slate-400 hover:text-slate-200"
+                tab === "logs" ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300" : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
               }`}
             >
               租户请求审计 ({logs.length})
@@ -602,7 +605,7 @@ export default function TenantsPage() {
           <div className="overflow-x-auto">
             {tab === "ledger" ? (
               <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-800/80 text-slate-400">
+                <thead className="border-b border-slate-200 bg-slate-50/70 text-slate-500 dark:border-slate-800/80 dark:bg-transparent dark:text-slate-400">
                   <tr>
                     <th className="px-4 py-2.5 font-medium">时间</th>
                     <th className="px-4 py-2.5 font-medium">请求 / 关联单号</th>
@@ -611,30 +614,30 @@ export default function TenantsPage() {
                     <th className="px-4 py-2.5 text-right font-medium">额度变动</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/60 tabular-nums">
+                <tbody className="divide-y divide-slate-200 tabular-nums dark:divide-slate-800/60">
                   {ledger.map((e) => (
-                    <tr key={`${e.id}-${e.request_id}`} className="hover:bg-slate-800/30">
-                      <td className="px-4 py-2.5 text-slate-400">{formatTime(e.created_at)}</td>
-                      <td className="px-4 py-2.5 font-mono text-[11px] text-slate-300">{e.request_id}</td>
+                    <tr key={`${e.id}-${e.request_id}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                      <td className="px-4 py-2.5 text-slate-500 dark:text-slate-400">{formatTime(e.created_at)}</td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-slate-700 dark:text-slate-300">{e.request_id}</td>
                       <td className="px-4 py-2.5">
                         <span
                           className={`rounded px-1.5 py-0.5 font-medium ${
                             e.event_type === 2
-                              ? "bg-emerald-500/15 text-emerald-300"
+                              ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-0"
                               : e.event_type === 1
-                                ? "bg-slate-700/50 text-slate-200"
-                                : "bg-amber-500/15 text-amber-300"
+                                ? "bg-slate-100 text-slate-700 dark:bg-slate-700/50 dark:text-slate-200"
+                                : "bg-amber-50 text-amber-700 ring-1 ring-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-0"
                           }`}
                         >
                           {e.event_type === 2 ? "管理员充值" : e.event_type === 1 ? "消费结算" : "对账冲正"}
                         </span>
                       </td>
-                      <td className="px-4 py-2.5 text-slate-300">
+                      <td className="px-4 py-2.5 text-slate-700 dark:text-slate-300">
                         {e.prompt_tokens} / {e.completion_tokens}
                       </td>
                       <td
                         className={`px-4 py-2.5 text-right font-semibold ${
-                          e.delta_quota >= 0 ? "text-emerald-300" : "text-rose-300"
+                          e.delta_quota >= 0 ? "text-emerald-600 dark:text-emerald-300" : "text-rose-600 dark:text-rose-300"
                         }`}
                       >
                         {e.delta_quota >= 0 ? "+" : ""}
@@ -646,7 +649,7 @@ export default function TenantsPage() {
               </table>
             ) : (
               <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-800/80 text-slate-400">
+                <thead className="border-b border-slate-200 bg-slate-50/70 text-slate-500 dark:border-slate-800/80 dark:bg-transparent dark:text-slate-400">
                   <tr>
                     <th className="px-4 py-2.5 font-medium">时间</th>
                     <th className="px-4 py-2.5 font-medium">模型</th>
@@ -655,16 +658,16 @@ export default function TenantsPage() {
                     <th className="px-4 py-2.5 font-medium">完成状态</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/60 tabular-nums">
+                <tbody className="divide-y divide-slate-200 tabular-nums dark:divide-slate-800/60">
                   {logs.map((row) => (
-                    <tr key={row.request_id} className="hover:bg-slate-800/30">
-                      <td className="px-4 py-2.5 text-slate-400">{formatTime(row.created_at)}</td>
-                      <td className="px-4 py-2.5 text-slate-200">{row.requested_model}</td>
-                      <td className="px-4 py-2.5 text-slate-300">
+                    <tr key={row.request_id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                      <td className="px-4 py-2.5 text-slate-500 dark:text-slate-400">{formatTime(row.created_at)}</td>
+                      <td className="px-4 py-2.5 font-medium text-slate-800 dark:text-slate-200">{row.requested_model}</td>
+                      <td className="px-4 py-2.5 text-slate-700 dark:text-slate-300">
                         {formatMicroQuota(row.reserved_quota)} → {formatMicroQuota(row.cost_quota)}
                       </td>
-                      <td className="px-4 py-2.5 text-slate-300">{row.ttft_ms} ms</td>
-                      <td className="px-4 py-2.5 text-slate-200">
+                      <td className="px-4 py-2.5 text-slate-700 dark:text-slate-300">{row.ttft_ms} ms</td>
+                      <td className="px-4 py-2.5 text-slate-800 dark:text-slate-200">
                         {row.status_code} · {row.finish_status}
                       </td>
                     </tr>
@@ -678,55 +681,40 @@ export default function TenantsPage() {
 
       {/* Create Tenant Modal */}
       {showNewTenant && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-[#0f1624] p-6">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 px-4 backdrop-blur-xs dark:bg-black/70">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-[#0f1624]">
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-white">新建企业租户工作空间</h2>
-              <button type="button" onClick={() => setShowNewTenant(false)} className="text-slate-400 hover:text-white">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">新建企业租户工作空间</h2>
+              <button type="button" onClick={() => setShowNewTenant(false)} className="text-slate-400 hover:text-slate-700 dark:hover:text-white">
                 <X className="h-5 w-5" />
               </button>
             </div>
             <form onSubmit={handleCreateTenant} className="space-y-3 text-xs">
               <div>
-                <label className="mb-1 block text-slate-300">工作空间名称</label>
-                <input
-                  required
-                  value={tenantName}
-                  onChange={(e) => setTenantName(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
-                />
+                <label className="mb-1 block text-slate-700 dark:text-slate-300">工作空间名称</label>
+                <input required value={tenantName} onChange={(e) => setTenantName(e.target.value)} className={inputCls} />
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="mb-1 block text-slate-300">路由等级分组</label>
-                  <select
-                    value={tenantTier}
-                    onChange={(e) => setTenantTier(e.target.value)}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
-                  >
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">路由等级分组</label>
+                  <select value={tenantTier} onChange={(e) => setTenantTier(e.target.value)} className={inputCls}>
                     <option value="default">default（默认）</option>
                     <option value="vip">vip（9折）</option>
                     <option value="enterprise">enterprise（8折）</option>
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-300">初始授信总额 (USD)</label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    value={tenantUSD}
-                    onChange={(e) => setTenantUSD(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
-                  />
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">初始授信总额 (USD)</label>
+                  <input type="number" step="0.1" value={tenantUSD} onChange={(e) => setTenantUSD(Number(e.target.value))} className={inputCls} />
                 </div>
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="mb-1 block text-slate-300">周期预算重置</label>
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">周期预算重置</label>
                   <select
                     value={tenantBudgetPeriod}
                     onChange={(e) => setTenantBudgetPeriod(e.target.value as "none" | "daily" | "monthly")}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
+                    className={inputCls}
                   >
                     <option value="none">不限周期</option>
                     <option value="daily">每日自动清零 (UTC)</option>
@@ -734,14 +722,14 @@ export default function TenantsPage() {
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-300">单周期预算上限 (USD)</label>
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">单周期预算上限 (USD)</label>
                   <input
                     type="number"
                     step="0.1"
                     disabled={tenantBudgetPeriod === "none"}
                     value={tenantBudgetUSD}
                     onChange={(e) => setTenantBudgetUSD(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white disabled:opacity-40"
+                    className={inputCls}
                   />
                 </div>
               </div>
@@ -749,11 +737,11 @@ export default function TenantsPage() {
                 <button
                   type="button"
                   onClick={() => setShowNewTenant(false)}
-                  className="rounded-lg border border-slate-700 px-4 py-2 text-slate-300"
+                  className="rounded-lg border border-slate-200 px-4 py-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                 >
                   取消
                 </button>
-                <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white">
+                <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-500">
                   创 建
                 </button>
               </div>
@@ -764,22 +752,22 @@ export default function TenantsPage() {
 
       {/* Edit Active Tenant Periodic Budget & Rate Limits Modal */}
       {showEditTenantBudget && activeTenant && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-[#0f1624] p-6">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 px-4 backdrop-blur-xs dark:bg-black/70">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-[#0f1624]">
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-white">配置「{activeTenant.name}」预算与限流</h2>
-              <button type="button" onClick={() => setShowEditTenantBudget(false)} className="text-slate-400 hover:text-white">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">配置「{activeTenant.name}」预算与限流</h2>
+              <button type="button" onClick={() => setShowEditTenantBudget(false)} className="text-slate-400 hover:text-slate-700 dark:hover:text-white">
                 <X className="h-5 w-5" />
               </button>
             </div>
             <form onSubmit={handleUpdateTenantBudget} className="space-y-3 text-xs">
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="mb-1 block text-slate-300">自动清零周期</label>
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">自动清零周期</label>
                   <select
                     value={editTenantPeriod}
                     onChange={(e) => setEditTenantPeriod(e.target.value as "none" | "daily" | "monthly")}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
+                    className={inputCls}
                   >
                     <option value="none">不启用周期上限</option>
                     <option value="daily">每日零点自动清零 (UTC)</option>
@@ -787,60 +775,45 @@ export default function TenantsPage() {
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-300">单周期上限 (USD)</label>
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">单周期上限 (USD)</label>
                   <input
                     type="number"
                     step="0.01"
                     disabled={editTenantPeriod === "none"}
                     value={editTenantBudgetUSD}
                     onChange={(e) => setEditTenantBudgetUSD(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white disabled:opacity-40"
+                    className={inputCls}
                   />
                 </div>
               </div>
               {editTenantPeriod !== "none" && (
-                <div className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-3 py-2 text-[11px] text-cyan-200">
+                <div className="rounded-lg border border-cyan-200 bg-cyan-50 px-3 py-2 text-[11px] text-cyan-800 dark:border-cyan-500/20 dark:bg-cyan-500/5 dark:text-cyan-200">
                   折合 {formatMicroQuota(editTenantBudgetUSD * MICRO_QUOTA_PER_USD)}；Lua 预扣将在窗口翻篇时零开销自动清零。
                 </div>
               )}
               <div className="grid grid-cols-3 gap-2">
                 <div>
-                  <label className="mb-1 block text-slate-300">租户 RPM</label>
-                  <input
-                    type="number"
-                    value={editTenantRPM}
-                    onChange={(e) => setEditTenantRPM(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
-                  />
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">租户 RPM</label>
+                  <input type="number" value={editTenantRPM} onChange={(e) => setEditTenantRPM(Number(e.target.value))} className={inputCls} />
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-300">租户 TPM</label>
-                  <input
-                    type="number"
-                    value={editTenantTPM}
-                    onChange={(e) => setEditTenantTPM(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
-                  />
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">租户 TPM</label>
+                  <input type="number" value={editTenantTPM} onChange={(e) => setEditTenantTPM(Number(e.target.value))} className={inputCls} />
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-300">最大并发流</label>
-                  <input
-                    type="number"
-                    value={editTenantInf}
-                    onChange={(e) => setEditTenantInf(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
-                  />
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">最大并发流</label>
+                  <input type="number" value={editTenantInf} onChange={(e) => setEditTenantInf(Number(e.target.value))} className={inputCls} />
                 </div>
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setShowEditTenantBudget(false)}
-                  className="rounded-lg border border-slate-700 px-4 py-2 text-slate-300"
+                  className="rounded-lg border border-slate-200 px-4 py-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                 >
                   取消
                 </button>
-                <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white">
+                <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-500">
                   保存并热同步
                 </button>
               </div>
@@ -851,11 +824,11 @@ export default function TenantsPage() {
 
       {/* Grant Quota Modal */}
       {showGrant && activeTenant && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-[#0f1624] p-6">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 px-4 backdrop-blur-xs dark:bg-black/70">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-[#0f1624]">
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-white">为「{activeTenant.name}」授信充值</h2>
-              <button type="button" onClick={() => setShowGrant(false)} className="text-slate-400 hover:text-white">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">为「{activeTenant.name}」授信充值</h2>
+              <button type="button" onClick={() => setShowGrant(false)} className="text-slate-400 hover:text-slate-700 dark:hover:text-white">
                 <X className="h-5 w-5" />
               </button>
             </div>
@@ -866,33 +839,27 @@ export default function TenantsPage() {
                     key={v}
                     type="button"
                     onClick={() => setGrantUSD(v)}
-                    className="rounded border border-slate-700 bg-slate-800 px-3 py-1.5 text-slate-200 hover:bg-slate-700"
+                    className="rounded border border-slate-200 bg-slate-100 px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                   >
                     +${v}
                   </button>
                 ))}
               </div>
               <div>
-                <label className="mb-1 block text-slate-300">
+                <label className="mb-1 block text-slate-700 dark:text-slate-300">
                   充值金额 (USD)（约合 {formatMicroQuota(grantUSD * MICRO_QUOTA_PER_USD)}）
                 </label>
-                <input
-                  type="number"
-                  step="0.01"
-                  value={grantUSD}
-                  onChange={(e) => setGrantUSD(Number(e.target.value))}
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
-                />
+                <input type="number" step="0.01" value={grantUSD} onChange={(e) => setGrantUSD(Number(e.target.value))} className={inputCls} />
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setShowGrant(false)}
-                  className="rounded-lg border border-slate-700 px-4 py-2 text-slate-300"
+                  className="rounded-lg border border-slate-200 px-4 py-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                 >
                   取消
                 </button>
-                <button type="submit" className="rounded-lg bg-emerald-600 px-4 py-2 font-semibold text-white">
+                <button type="submit" className="rounded-lg bg-emerald-600 px-4 py-2 font-semibold text-white hover:bg-emerald-500">
                   确认入账
                 </button>
               </div>
@@ -903,69 +870,44 @@ export default function TenantsPage() {
 
       {/* Create API Key Modal */}
       {showNewKey && activeTenant && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-[#0f1624] p-6">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 px-4 backdrop-blur-xs dark:bg-black/70">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-[#0f1624]">
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-white">为「{activeTenant.name}」签发密钥</h2>
-              <button type="button" onClick={() => setShowNewKey(false)} className="text-slate-400 hover:text-white">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">为「{activeTenant.name}」签发密钥</h2>
+              <button type="button" onClick={() => setShowNewKey(false)} className="text-slate-400 hover:text-slate-700 dark:hover:text-white">
                 <X className="h-5 w-5" />
               </button>
             </div>
             <form onSubmit={handleCreateKey} className="space-y-3 text-xs">
               <div>
-                <label className="mb-1 block text-slate-300">密钥备注名</label>
-                <input
-                  required
-                  value={keyName}
-                  onChange={(e) => setKeyName(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
-                />
+                <label className="mb-1 block text-slate-700 dark:text-slate-300">密钥备注名</label>
+                <input required value={keyName} onChange={(e) => setKeyName(e.target.value)} className={inputCls} />
               </div>
               <div className="grid grid-cols-3 gap-2">
                 <div>
-                  <label className="mb-1 block text-slate-300">每分钟请求 (RPM)</label>
-                  <input
-                    type="number"
-                    value={keyRPM}
-                    onChange={(e) => setKeyRPM(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
-                  />
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">每分钟请求 (RPM)</label>
+                  <input type="number" value={keyRPM} onChange={(e) => setKeyRPM(Number(e.target.value))} className={inputCls} />
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-300">每分钟 Token (TPM)</label>
-                  <input
-                    type="number"
-                    value={keyTPM}
-                    onChange={(e) => setKeyTPM(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
-                  />
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">每分钟 Token (TPM)</label>
+                  <input type="number" value={keyTPM} onChange={(e) => setKeyTPM(Number(e.target.value))} className={inputCls} />
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-300">最大并发数</label>
-                  <input
-                    type="number"
-                    value={keyMaxInf}
-                    onChange={(e) => setKeyMaxInf(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
-                  />
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">最大并发数</label>
+                  <input type="number" value={keyMaxInf} onChange={(e) => setKeyMaxInf(Number(e.target.value))} className={inputCls} />
                 </div>
               </div>
               <div>
-                <label className="mb-1 block text-slate-300">总配额上限（micro_quota，-1 表示共享租户池）</label>
-                <input
-                  type="number"
-                  value={keyCap}
-                  onChange={(e) => setKeyCap(Number(e.target.value))}
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
-                />
+                <label className="mb-1 block text-slate-700 dark:text-slate-300">总配额上限（micro_quota，-1 表示共享租户池）</label>
+                <input type="number" value={keyCap} onChange={(e) => setKeyCap(Number(e.target.value))} className={inputCls} />
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="mb-1 block text-slate-300">密钥周期预算</label>
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">密钥周期预算</label>
                   <select
                     value={keyBudgetPeriod}
                     onChange={(e) => setKeyBudgetPeriod(e.target.value as "none" | "daily" | "monthly")}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
+                    className={inputCls}
                   >
                     <option value="none">不限周期</option>
                     <option value="daily">每日自动清零</option>
@@ -973,14 +915,14 @@ export default function TenantsPage() {
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-300">单周期上限 (USD)</label>
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">单周期上限 (USD)</label>
                   <input
                     type="number"
                     step="0.01"
                     disabled={keyBudgetPeriod === "none"}
                     value={keyBudgetUSD}
                     onChange={(e) => setKeyBudgetUSD(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white disabled:opacity-40"
+                    className={inputCls}
                   />
                 </div>
               </div>
@@ -988,11 +930,11 @@ export default function TenantsPage() {
                 <button
                   type="button"
                   onClick={() => setShowNewKey(false)}
-                  className="rounded-lg border border-slate-700 px-4 py-2 text-slate-300"
+                  className="rounded-lg border border-slate-200 px-4 py-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                 >
                   取消
                 </button>
-                <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white">
+                <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-500">
                   生成密钥
                 </button>
               </div>
@@ -1003,22 +945,22 @@ export default function TenantsPage() {
 
       {/* Edit API Key Budget & Limits Modal */}
       {editingKey && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-[#0f1624] p-6">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 px-4 backdrop-blur-xs dark:bg-black/70">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-[#0f1624]">
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-white">编辑密钥「{editingKey.name}」预算与限流</h2>
-              <button type="button" onClick={() => setEditingKey(null)} className="text-slate-400 hover:text-white">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">编辑密钥「{editingKey.name}」预算与限流</h2>
+              <button type="button" onClick={() => setEditingKey(null)} className="text-slate-400 hover:text-slate-700 dark:hover:text-white">
                 <X className="h-5 w-5" />
               </button>
             </div>
             <form onSubmit={handleUpdateKeyBudget} className="space-y-3 text-xs">
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="mb-1 block text-slate-300">密钥周期预算</label>
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">密钥周期预算</label>
                   <select
                     value={editKeyPeriod}
                     onChange={(e) => setEditKeyPeriod(e.target.value as "none" | "daily" | "monthly")}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
+                    className={inputCls}
                   >
                     <option value="none">不限周期</option>
                     <option value="daily">每日自动清零</option>
@@ -1026,64 +968,44 @@ export default function TenantsPage() {
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-300">单周期上限 (USD)</label>
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">单周期上限 (USD)</label>
                   <input
                     type="number"
                     step="0.01"
                     disabled={editKeyPeriod === "none"}
                     value={editKeyBudgetUSD}
                     onChange={(e) => setEditKeyBudgetUSD(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white disabled:opacity-40"
+                    className={inputCls}
                   />
                 </div>
               </div>
               <div>
-                <label className="mb-1 block text-slate-300">总配额上限（micro_quota，-1 表示共享租户池）</label>
-                <input
-                  type="number"
-                  value={editKeyCap}
-                  onChange={(e) => setEditKeyCap(Number(e.target.value))}
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
-                />
+                <label className="mb-1 block text-slate-700 dark:text-slate-300">总配额上限（micro_quota，-1 表示共享租户池）</label>
+                <input type="number" value={editKeyCap} onChange={(e) => setEditKeyCap(Number(e.target.value))} className={inputCls} />
               </div>
               <div className="grid grid-cols-3 gap-2">
                 <div>
-                  <label className="mb-1 block text-slate-300">RPM</label>
-                  <input
-                    type="number"
-                    value={editKeyRPM}
-                    onChange={(e) => setEditKeyRPM(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
-                  />
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">RPM</label>
+                  <input type="number" value={editKeyRPM} onChange={(e) => setEditKeyRPM(Number(e.target.value))} className={inputCls} />
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-300">TPM</label>
-                  <input
-                    type="number"
-                    value={editKeyTPM}
-                    onChange={(e) => setEditKeyTPM(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
-                  />
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">TPM</label>
+                  <input type="number" value={editKeyTPM} onChange={(e) => setEditKeyTPM(Number(e.target.value))} className={inputCls} />
                 </div>
                 <div>
-                  <label className="mb-1 block text-slate-300">并发上限</label>
-                  <input
-                    type="number"
-                    value={editKeyInf}
-                    onChange={(e) => setEditKeyInf(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
-                  />
+                  <label className="mb-1 block text-slate-700 dark:text-slate-300">并发上限</label>
+                  <input type="number" value={editKeyInf} onChange={(e) => setEditKeyInf(Number(e.target.value))} className={inputCls} />
                 </div>
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setEditingKey(null)}
-                  className="rounded-lg border border-slate-700 px-4 py-2 text-slate-300"
+                  className="rounded-lg border border-slate-200 px-4 py-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                 >
                   取消
                 </button>
-                <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white">
+                <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-500">
                   保存生效
                 </button>
               </div>
