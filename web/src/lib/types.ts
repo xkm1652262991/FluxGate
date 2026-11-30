@@ -221,13 +221,24 @@ export interface ChatMessage {
 export interface ModelPricing {
   id: number;
   model: string;
-  model_type: "chat" | "embedding" | "rerank" | string;
+  model_type: "chat" | "embedding" | "rerank" | "image" | "audio_tts" | "audio_stt" | string;
   input_micro_per_1k: number;
   output_micro_per_1k: number;
   cached_input_micro_1k: number;
   per_call_micro: number;
   status: number;
   updated_at: string;
+}
+
+export interface ImageGenerationResponse {
+  created: number;
+  data: Array<{ url?: string; b64_json?: string; revised_prompt?: string }>;
+}
+
+export interface AudioTranscriptionResponse {
+  text: string;
+  language?: string;
+  duration?: number;
 }
 
 export interface EmbeddingResponse {

@@ -552,11 +552,52 @@ type RerankResponse struct {
 	Usage   *TokenUsage        `json:"usage,omitempty"`
 }
 
+// ImageGenerationRequest models an OpenAI-compatible POST /v1/images/generations request.
+type ImageGenerationRequest struct {
+	Model          string `json:"model"`
+	Prompt         string `json:"prompt"`
+	N              int    `json:"n,omitempty"`
+	Size           string `json:"size,omitempty"`
+	Quality        string `json:"quality,omitempty"`
+	ResponseFormat string `json:"response_format,omitempty"`
+	Style          string `json:"style,omitempty"`
+	User           string `json:"user,omitempty"`
+}
+
+// ImageGenerationData represents a single generated image payload (URL or base64).
+type ImageGenerationData struct {
+	URL           string `json:"url,omitempty"`
+	B64JSON       string `json:"b64_json,omitempty"`
+	RevisedPrompt string `json:"revised_prompt,omitempty"`
+}
+
+// ImageGenerationResponse models an OpenAI-compatible POST /v1/images/generations response.
+type ImageGenerationResponse struct {
+	Created int64                 `json:"created"`
+	Data    []ImageGenerationData `json:"data"`
+}
+
+// AudioSpeechRequest models an OpenAI-compatible POST /v1/audio/speech (TTS) request.
+type AudioSpeechRequest struct {
+	Model          string   `json:"model"`
+	Input          string   `json:"input"`
+	Voice          string   `json:"voice,omitempty"`
+	ResponseFormat string   `json:"response_format,omitempty"`
+	Speed          *float64 `json:"speed,omitempty"`
+}
+
+// AudioTranscriptionResponse models a Whisper-compatible POST /v1/audio/transcriptions response.
+type AudioTranscriptionResponse struct {
+	Text     string  `json:"text"`
+	Language string  `json:"language,omitempty"`
+	Duration float64 `json:"duration,omitempty"`
+}
+
 // ModelPricing stores dynamic per-model billing rates in micro_quota (1 USD = 500,000 micro_quota).
 type ModelPricing struct {
 	ID                 uint64    `json:"id"`
 	Model              string    `json:"model"`
-	ModelType          string    `json:"model_type"` // chat | embedding | rerank
+	ModelType          string    `json:"model_type"` // chat | embedding | rerank | image | audio_tts | audio_stt
 	InputMicroPer1K    int64     `json:"input_micro_per_1k"`
 	OutputMicroPer1K   int64     `json:"output_micro_per_1k"`
 	CachedInputMicro1K int64     `json:"cached_input_micro_1k"`
@@ -576,6 +617,11 @@ func DefaultModelPricings() []ModelPricing {
 		{ID: 5, Model: "claude-3-5-sonnet", ModelType: "chat", InputMicroPer1K: 1500, OutputMicroPer1K: 7500, CachedInputMicro1K: 150, PerCallMicro: 0, Status: 1, UpdatedAt: now},
 		{ID: 6, Model: "text-embedding-3-small", ModelType: "embedding", InputMicroPer1K: 10, OutputMicroPer1K: 0, CachedInputMicro1K: 10, PerCallMicro: 0, Status: 1, UpdatedAt: now},
 		{ID: 7, Model: "bge-reranker-v2-m3", ModelType: "rerank", InputMicroPer1K: 25, OutputMicroPer1K: 0, CachedInputMicro1K: 25, PerCallMicro: 0, Status: 1, UpdatedAt: now},
+		{ID: 8, Model: "dall-e-3", ModelType: "image", InputMicroPer1K: 0, OutputMicroPer1K: 0, CachedInputMicro1K: 0, PerCallMicro: 20000, Status: 1, UpdatedAt: now},
+		{ID: 9, Model: "gpt-image-1", ModelType: "image", InputMicroPer1K: 0, OutputMicroPer1K: 0, CachedInputMicro1K: 0, PerCallMicro: 20000, Status: 1, UpdatedAt: now},
+		{ID: 10, Model: "tts-1", ModelType: "audio_tts", InputMicroPer1K: 7500, OutputMicroPer1K: 0, CachedInputMicro1K: 7500, PerCallMicro: 0, Status: 1, UpdatedAt: now},
+		{ID: 11, Model: "tts-1-hd", ModelType: "audio_tts", InputMicroPer1K: 15000, OutputMicroPer1K: 0, CachedInputMicro1K: 15000, PerCallMicro: 0, Status: 1, UpdatedAt: now},
+		{ID: 12, Model: "whisper-1", ModelType: "audio_stt", InputMicroPer1K: 50000, OutputMicroPer1K: 0, CachedInputMicro1K: 50000, PerCallMicro: 0, Status: 1, UpdatedAt: now},
 	}
 }
 

@@ -9,8 +9,8 @@
 | 阶段 | 解决核心痛点 | 关键模块改动 |
 | :--- | :--- | :--- |
 | **Stage 7A** | 多副本集群下熔断状态孤岛；缺乏按日/按月自动重置预算管控 | `internal/balancer`、`internal/quota`、`scripts/lua`、`internal/repo`、`internal/control`、`web/src/app/tenants` |
-| **Stage 7B** | 线上错误/重试轨迹难排查；无 Prometheus `/metrics` 与主动告警推送 | `internal/observability`（待建）、`internal/alert`（待建）、`web/src/app/{logs,alerts}`（待建） |
-| **Stage 7C** | 入口只支持 OpenAI 对话协议；缺少图像生成、TTS 合成与 STT 转录端点 | `internal/adaptor`、`internal/proxy`、`web/src/app/playground` |
+| **Stage 7B** | 线上错误/重试轨迹难排查；无 Prometheus `/metrics` 与主动告警推送 | `internal/observability`、`internal/alert`、`web/src/app/{logs,alerts}` |
+| **Stage 7C** | 入口只支持 OpenAI 对话协议；缺少图像生成、TTS 合成与 STT 转录端点 | `internal/adaptor`、`internal/proxy`、`internal/mockupstream`、`web/src/app/playground` |
 
 ---
 
@@ -106,9 +106,24 @@
 
 ---
 
-## 5. 后续子阶段设计占位（Stage 7C）
+## 5. Stage 7C：原生 `/v1/messages` 入站与图像 / 语音多模态端点（已完成）
 
-### 5.1 Stage 7C：原生 `/v1/messages` + 文生图 & 语音多模态端点（下一阶段）
-- `POST /v1/messages`（兼容 `x-api-key`、`Authorization: Bearer`、Anthropic ↔ OpenAI 双向 SSE 状态机封装）；
-- `model_pricings` 扩展按张（Image）、按千字符（TTS）、按秒（STT）计价字段；
-- `POST /v1/images/generations`、`POST /v1/audio/speech`、`POST /v1/audio/transcriptions` 数据面与演练场测试台。
+### 5.1 原生 Anthropic Messages 入站协议（`POST /v1/messages`）
+- **双 Header 鉴权（[relay.go](file:///d:/antigravity-data/learn/FluxGate/internal/proxy/relay.go)）**：`authenticate(r)` 优先解析 `Authorization: Bearer sk-fg-...`，若缺失则自动回退读取 `x-api-key` 请求头；同时在 `corsMiddleware` 放行 `x-api-key, anthropic-version, anthropic-beta`，可直接兼容 Claude Code CLI、Anthropic 官方 SDK 以及浏览器演示台。
+- **双向 IR 转译与 SSE 封装状态机（[anthropic_inbound.go](file:///d:/antigravity-data/learn/FluxGate/internal/adaptor/anthropic_inbound.go)、[messages.go](file:///d:/antigravity-data/learn/FluxGate/internal/proxy/messages.go)）**：
+  1. `ParseAnthropicInboundRequest` 将 Anthropic 请求（`system` 字符串或文本块数组、`messages` 中的 `text` / `image` / `tool_use` / `tool_result`、`tools.input_schema`、`tool_choice`）规范化为统一的 `domain.ChatCompletionRequest`，注意在同一条 `user` 消息中自动将 `tool_result` 提取为独立的 `tool` 角色消息并置于后续 `user` 文本之前，以严格满足 OpenAI 消息序列规范；
+  2. 随后沿用 FluxGate 同一套 P2C + EWMA 路由与故障转移热路径：命中 `anthropic` 渠道则直通 Claude Messages 协议，若 Claude 渠道异常降级至 `openai`/`deepseek` 渠道，也能实现**跨协议透明 Failover**；
+  3. 回程渲染由 `FormatAnthropicNonStreamResponse`（非流式）与 `AnthropicSSEWriter`（流式）负责，后者维护当前激活块类型（`thinking` / `text` / `tool_use`）与递增值下标，按需自动签发 `message_start` → `content_block_start` → `content_block_delta`（`thinking_delta` / `text_delta` / `input_json_delta`）→ `content_block_stop` → `message_delta` → `message_stop`。
+
+### 5.2 多模态端点与差异化定价体系（`005` 迁移）
+在保持 `model_pricings` 零破坏性变更的前提下（见 [005_stage7c_multimodal_pricings.sql](file:///d:/antigravity-data/learn/FluxGate/migrations/005_stage7c_multimodal_pricings.sql) 与 [pricing.go](file:///d:/antigravity-data/learn/FluxGate/internal/proxy/pricing.go)），扩展三种非文本 `model_type` 及其专用接口（[multimodal.go](file:///d:/antigravity-data/learn/FluxGate/internal/proxy/multimodal.go)）：
+
+| 端点 | `model_type` | 默认种子与计量语义 | 流转与安全边界 |
+| :--- | :--- | :--- | :--- |
+| **`POST /v1/images/generations`** | `image` | `dall-e-3` / `gpt-image-1`（`per_call_micro=20000`，即 \$0.04/张），按 `n × 画质(hd ×2.0, low ×0.5) × 分辨率(竖/横版 ×1.5, 小图 ×0.5) × 分组折扣` | 支持多兆 `b64_json`（最大 `32MB`）与 `url` 响应体透传，按实际生成张数精确 `Settle` |
+| **`POST /v1/audio/speech`** | `audio_tts` | `tts-1`（`7500 mq/1K 字符`）、`tts-1-hd`（`15000 mq/1K 字符`），按 UTF-8 字符数 `RuneCount` 精确计费 | 响应头就绪后直接 `io.Copy` 零缓存透传 `audio/wav` / `audio/mpeg` 二进制音频流 |
+| **`POST /v1/audio/transcriptions`** | `audio_stt` | `whisper-1`（`input_micro_per_1k=50000`，即 `50 mq/秒`），按音频时长秒数（`verbose_json.duration` 或按 `16KB/s` 字节数兜底估算）计费 | 单文件限制 `≤25MB`；预先抽取 `model` 与字节数完成限流与按保守码率 `Reserve`，故障转移发生模型映射时自动重写 `model` 表单域并复用同一缓冲区重试 |
+
+### 5.3 联调测试台（[playground/page.tsx](file:///d:/antigravity-data/learn/FluxGate/web/src/app/playground/page.tsx)）
+- 升级 [server.go](file:///d:/antigravity-data/learn/FluxGate/internal/mockupstream/server.go) 真实支持图像 SVG Data URI / `b64_json` 生成、真实可播放 8kHz 双音阶 `.wav` 合成与 Multipart 转写响应；
+- `/playground` 演练场支持 `Claude 原生 (/v1/messages)`、`文生图 (Images)` 与 `语音 TTS → 一键送入 Whisper STT 闭环` 调试。

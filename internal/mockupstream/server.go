@@ -3,9 +3,14 @@
 package mockupstream
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"html"
+	"io"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -90,6 +95,9 @@ func NewServer(profile ChaosProfile) *Server {
 	s.mux.HandleFunc("POST /v1/messages", s.handleAnthropicMessages)
 	s.mux.HandleFunc("POST /v1/embeddings", s.handleEmbeddings)
 	s.mux.HandleFunc("POST /v1/rerank", s.handleRerank)
+	s.mux.HandleFunc("POST /v1/images/generations", s.handleImageGenerations)
+	s.mux.HandleFunc("POST /v1/audio/speech", s.handleAudioSpeech)
+	s.mux.HandleFunc("POST /v1/audio/transcriptions", s.handleAudioTranscriptions)
 	return s
 }
 
@@ -819,6 +827,201 @@ func (s *Server) handleRerank(w http.ResponseWriter, r *http.Request) {
 			TotalTokens:  totalTokens,
 		},
 	})
+}
+
+func (s *Server) handleImageGenerations(w http.ResponseWriter, r *http.Request) {
+	s.totalRequests.Add(1)
+
+	var req domain.ImageGenerationRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error())
+		return
+	}
+	if req.Model == "" {
+		req.Model = "dall-e-3"
+	}
+	plan := s.buildRequestPlan(r, nil)
+	if s.maybeWriteInjectedError(w, plan, false) {
+		return
+	}
+	if !cancellableSleep(r.Context(), time.Duration(plan.ttftMs)*time.Millisecond) {
+		return
+	}
+
+	n := req.N
+	if n <= 0 {
+		n = 1
+	} else if n > 4 {
+		n = 4
+	}
+	size := strings.TrimSpace(req.Size)
+	if size == "" {
+		size = "1024x1024"
+	}
+	quality := strings.TrimSpace(req.Quality)
+	if quality == "" {
+		quality = "standard"
+	}
+
+	data := make([]domain.ImageGenerationData, 0, n)
+	for i := 0; i < n; i++ {
+		svg := buildMockSVGCard(req.Model, size, quality, req.Prompt, i+1)
+		b64 := base64.StdEncoding.EncodeToString([]byte(svg))
+		item := domain.ImageGenerationData{
+			RevisedPrompt: fmt.Sprintf("[%s | %s | %s] %s", req.Model, size, quality, req.Prompt),
+		}
+		if strings.EqualFold(req.ResponseFormat, "b64_json") {
+			item.B64JSON = b64
+		} else {
+			item.URL = "data:image/svg+xml;base64," + b64
+		}
+		data = append(data, item)
+	}
+
+	writeJSON(w, http.StatusOK, domain.ImageGenerationResponse{
+		Created: time.Now().Unix(),
+		Data:    data,
+	})
+}
+
+func (s *Server) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
+	s.totalRequests.Add(1)
+
+	var req domain.AudioSpeechRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error())
+		return
+	}
+	if req.Model == "" {
+		req.Model = "tts-1"
+	}
+	plan := s.buildRequestPlan(r, nil)
+	if s.maybeWriteInjectedError(w, plan, false) {
+		return
+	}
+	if !cancellableSleep(r.Context(), time.Duration(plan.ttftMs)*time.Millisecond) {
+		return
+	}
+
+	wav := buildMockChimeWAV(req.Input)
+	w.Header().Set("Content-Type", "audio/wav")
+	w.Header().Set("Content-Length", strconv.Itoa(len(wav)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(wav)
+}
+
+func (s *Server) handleAudioTranscriptions(w http.ResponseWriter, r *http.Request) {
+	s.totalRequests.Add(1)
+
+	plan := s.buildRequestPlan(r, nil)
+	if s.maybeWriteInjectedError(w, plan, false) {
+		return
+	}
+	if err := r.ParseMultipartForm(16 << 20); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_multipart", err.Error())
+		return
+	}
+	model := strings.TrimSpace(r.FormValue("model"))
+	if model == "" {
+		model = "whisper-1"
+	}
+	respFormat := strings.TrimSpace(r.FormValue("response_format"))
+	fileName := "audio.wav"
+	var fileBytes int64
+	if f, hdr, err := r.FormFile("file"); err == nil {
+		if hdr != nil && hdr.Filename != "" {
+			fileName = hdr.Filename
+		}
+		n, _ := io.Copy(io.Discard, f)
+		fileBytes = n
+		_ = f.Close()
+	}
+	if !cancellableSleep(r.Context(), time.Duration(plan.ttftMs)*time.Millisecond) {
+		return
+	}
+
+	duration := math.Max(1.2, math.Round(float64(fileBytes)/16000.0*10)/10)
+	text := fmt.Sprintf("【FluxGate Mock STT 转写】已成功识别音频文件 %s（%d 字节，模型 %s，估算时长 %.1fs）", fileName, fileBytes, model, duration)
+	if strings.EqualFold(respFormat, "text") {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, text)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, domain.AudioTranscriptionResponse{
+		Text:     text,
+		Language: "zh",
+		Duration: duration,
+	})
+}
+
+func buildMockSVGCard(model, size, quality, prompt string, index int) string {
+	excerpt := domain.SanitizeTraceText(prompt, 48)
+	palettes := [][2]string{
+		{"#312e81", "#0f766e"},
+		{"#1e3a8a", "#6d28d9"},
+		{"#7c2d12", "#be123c"},
+		{"#064e3b", "#0369a1"},
+	}
+	pal := palettes[(index-1)%len(palettes)]
+	return fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400" viewBox="0 0 640 400">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%%" stop-color="%s"/>
+      <stop offset="100%%" stop-color="%s"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="400" rx="20" fill="url(#bg)"/>
+  <circle cx="520" cy="95" r="70" fill="rgba(255,255,255,0.12)"/>
+  <circle cx="110" cy="320" r="95" fill="rgba(255,255,255,0.08)"/>
+  <text x="36" y="54" fill="#e2e8f0" font-family="sans-serif" font-size="16" font-weight="bold">FluxGate Mock Image #%d · %s</text>
+  <text x="36" y="84" fill="#cbd5e1" font-family="monospace" font-size="13">size=%s · quality=%s</text>
+  <rect x="36" y="128" width="568" height="210" rx="14" fill="rgba(15,23,42,0.55)" stroke="rgba(255,255,255,0.18)"/>
+  <text x="58" y="185" fill="#f8fafc" font-family="sans-serif" font-size="20" font-weight="600">%s</text>
+  <text x="58" y="310" fill="#94a3b8" font-family="sans-serif" font-size="12">Generated locally by FluxGate Programmable Mock Upstream</text>
+</svg>`, pal[0], pal[1], index, html.EscapeString(model), html.EscapeString(size), html.EscapeString(quality), html.EscapeString(excerpt))
+}
+
+func buildMockChimeWAV(input string) []byte {
+	const sampleRate = 8000
+	runes := utf8.RuneCountInString(input)
+	durSec := math.Min(1.5, math.Max(0.5, float64(runes)*0.04))
+	numSamples := int(float64(sampleRate) * durSec)
+	dataBytes := uint32(numSamples * 2)
+
+	var buf bytes.Buffer
+	buf.Grow(44 + int(dataBytes))
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(36)+dataBytes)
+	buf.WriteString("WAVEfmt ")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1)) // PCM
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1)) // mono
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate*2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(16))
+	buf.WriteString("data")
+	_ = binary.Write(&buf, binary.LittleEndian, dataBytes)
+
+	half := numSamples / 2
+	for i := 0; i < numSamples; i++ {
+		freq := 523.25 // C5
+		if i >= half {
+			freq = 659.25 // E5
+		}
+		t := float64(i) / float64(sampleRate)
+		env := 1.0
+		if i < 200 {
+			env = float64(i) / 200.0
+		} else if i > numSamples-400 {
+			env = float64(numSamples-i) / 400.0
+		}
+		sample := int16(9000.0 * env * math.Sin(2*math.Pi*freq*t))
+		_ = binary.Write(&buf, binary.LittleEndian, sample)
+	}
+	return buf.Bytes()
 }
 
 func shouldReturnToolCall(tools []domain.Tool, msgs []domain.ChatMessage) bool {

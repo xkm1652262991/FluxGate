@@ -203,3 +203,72 @@ func EstimateReserveQuota(req *domain.ChatCompletionRequest, tierGroup string, e
 	}
 	return CalculateQuotaWithPricing(mp, model, tierGroup, estPromptTokens, maxComp, 0)
 }
+
+// CalculateImageQuota computes micro_quota for image generation endpoints based on image count, size, and quality.
+func CalculateImageQuota(mp *domain.ModelPricing, tierGroup string, n int, size, quality string) int64 {
+	if n <= 0 {
+		n = 1
+	}
+	basePerImage := float64(20000) // default $0.04/image (20,000 micro_quota)
+	if mp != nil && mp.Status == 1 {
+		if mp.PerCallMicro > 0 {
+			basePerImage = float64(mp.PerCallMicro)
+		} else if mp.OutputMicroPer1K > 0 {
+			basePerImage = float64(mp.OutputMicroPer1K)
+		}
+	}
+	qualMult := 1.0
+	switch strings.ToLower(strings.TrimSpace(quality)) {
+	case "hd", "high":
+		qualMult = 2.0
+	case "low":
+		qualMult = 0.5
+	}
+	sizeMult := 1.0
+	switch strings.ToLower(strings.TrimSpace(size)) {
+	case "1024x1792", "1792x1024", "1536x1024", "1024x1536":
+		sizeMult = 1.5
+	case "256x256", "512x512":
+		sizeMult = 0.5
+	}
+	raw := float64(n) * basePerImage * qualMult * sizeMult * groupDiscountMultiplier(tierGroup)
+	cost := int64(math.Ceil(raw))
+	if cost < 1 {
+		cost = 1
+	}
+	return cost
+}
+
+// CalculateTTSQuota computes micro_quota for text-to-speech synthesis by input character count (per 1K chars).
+func CalculateTTSQuota(mp *domain.ModelPricing, tierGroup string, charCount int) int64 {
+	if charCount <= 0 {
+		charCount = 1
+	}
+	ratePer1KChars := float64(7500) // default $0.015 / 1K chars
+	if mp != nil && mp.Status == 1 && mp.InputMicroPer1K > 0 {
+		ratePer1KChars = float64(mp.InputMicroPer1K)
+	}
+	raw := float64(charCount) * ratePer1KChars / 1000.0 * groupDiscountMultiplier(tierGroup)
+	cost := int64(math.Ceil(raw))
+	if cost < 1 {
+		cost = 1
+	}
+	return cost
+}
+
+// CalculateSTTQuota computes micro_quota for speech-to-text transcription by audio duration in seconds (rate = per 1K seconds).
+func CalculateSTTQuota(mp *domain.ModelPricing, tierGroup string, durationSec float64) int64 {
+	if durationSec <= 0 {
+		durationSec = 1.0
+	}
+	ratePer1KSec := float64(50000) // default $0.006/min = $0.0001/sec = 50 mq/sec = 50,000 mq/1K sec
+	if mp != nil && mp.Status == 1 && mp.InputMicroPer1K > 0 {
+		ratePer1KSec = float64(mp.InputMicroPer1K)
+	}
+	raw := durationSec * ratePer1KSec / 1000.0 * groupDiscountMultiplier(tierGroup)
+	cost := int64(math.Ceil(raw))
+	if cost < 1 {
+		cost = 1
+	}
+	return cost
+}

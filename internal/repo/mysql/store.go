@@ -23,6 +23,13 @@ type Store struct {
 
 // Open initializes a pooled MySQL *sql.DB connection and verifies connectivity.
 func Open(ctx context.Context, dsn string, maxOpen, maxIdle int, connMaxLifetime time.Duration) (*sql.DB, error) {
+	if !strings.Contains(dsn, "clientFoundRows=") {
+		if strings.Contains(dsn, "?") {
+			dsn += "&clientFoundRows=true"
+		} else {
+			dsn += "?clientFoundRows=true"
+		}
+	}
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("sql.Open mysql: %w", err)

@@ -248,8 +248,12 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 	mux.Handle("GET /metrics", app.Metrics)
 	mux.HandleFunc("GET /v1/models", app.Relay.HandleModels)
 	mux.HandleFunc("POST /v1/chat/completions", app.Relay.HandleChatCompletions)
+	mux.HandleFunc("POST /v1/messages", app.Relay.HandleMessages)
 	mux.HandleFunc("POST /v1/embeddings", app.Relay.HandleEmbeddings)
 	mux.HandleFunc("POST /v1/rerank", app.Relay.HandleRerank)
+	mux.HandleFunc("POST /v1/images/generations", app.Relay.HandleImageGenerations)
+	mux.HandleFunc("POST /v1/audio/speech", app.Relay.HandleAudioSpeech)
+	mux.HandleFunc("POST /v1/audio/transcriptions", app.Relay.HandleAudioTranscriptions)
 	app.Control.RegisterRoutes(mux)
 
 	app.Handler = corsMiddleware(requestIDMiddleware(mux))
@@ -319,7 +323,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-Id, X-Mock-TTFT-Ms, X-Mock-TPOT-Ms, X-Mock-Tokens, X-Mock-Force-Status, X-Mock-Retry-After, X-Mock-Drop-After-Chunks")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, x-api-key, anthropic-version, anthropic-beta, Content-Type, X-Request-Id, X-Mock-TTFT-Ms, X-Mock-TPOT-Ms, X-Mock-Tokens, X-Mock-Force-Status, X-Mock-Retry-After, X-Mock-Drop-After-Chunks")
 		w.Header().Set("Access-Control-Expose-Headers", "X-FluxGate-Request-Id, X-FluxGate-Channel-Id, X-FluxGate-Provider, X-FluxGate-Retry-Count, X-FluxGate-TTFT-Ms, X-FluxGate-Reserved-Quota")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

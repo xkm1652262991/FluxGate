@@ -1,18 +1,45 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, BrainCircuit, Flame, Layers, Send, Sparkles, Square, Wrench } from "lucide-react";
+import {
+  AlertTriangle,
+  BrainCircuit,
+  Flame,
+  Image as ImageIcon,
+  Layers,
+  Mic,
+  Send,
+  Sparkles,
+  Square,
+  Terminal,
+  Upload,
+  Volume2,
+  Wrench,
+} from "lucide-react";
 
 import { AppShell } from "@/components/AppShell";
 import {
+  callAudioSpeech,
+  callAudioTranscriptions,
   callEmbeddings,
+  callImageGenerations,
   callRerank,
   getSavedPlaygroundKey,
   setSavedPlaygroundKey,
+  streamAnthropicMessages,
   streamChatCompletion,
 } from "@/lib/api";
 import { formatMicroQuota } from "@/lib/format";
-import type { ChatMessage, EmbeddingResponse, RerankResponse, StreamTelemetry } from "@/lib/types";
+import type {
+  AudioTranscriptionResponse,
+  ChatMessage,
+  EmbeddingResponse,
+  ImageGenerationResponse,
+  RerankResponse,
+  StreamTelemetry,
+} from "@/lib/types";
+
+type EndpointTab = "chat" | "anthropic" | "images" | "audio" | "embeddings" | "rerank";
 
 const INITIAL_TELEMETRY: StreamTelemetry = {
   phase: "idle",
@@ -66,7 +93,7 @@ const SAMPLE_TOOLS = [
 ];
 
 export default function PlaygroundPage() {
-  const [endpointMode, setEndpointMode] = useState<"chat" | "embeddings" | "rerank">("chat");
+  const [endpointMode, setEndpointMode] = useState<EndpointTab>("chat");
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState("gpt-4o");
   const [stream, setStream] = useState(true);
@@ -79,6 +106,30 @@ export default function PlaygroundPage() {
   const [prompt, setPrompt] = useState("请解释 FluxGate 的两阶段预冻结结算（Reserve-Settle）配额模型是如何防止高并发超卖的？");
   const [streaming, setStreaming] = useState(false);
   const [telemetry, setTelemetry] = useState<StreamTelemetry>(INITIAL_TELEMETRY);
+
+  // Anthropic native /v1/messages state
+  const [anthModel, setAnthModel] = useState("claude-3-5-sonnet");
+  const [anthSystem, setAnthSystem] = useState("你是 Claude Code CLI 背后接入的 FluxGate 企业网关架构顾问，请用中文精炼作答。");
+  const [anthPrompt, setAnthPrompt] = useState("请验证通过 x-api-key 请求原生 /v1/messages 接口并返回标准 Anthropic SSE 事件流。");
+  const [anthMessages, setAnthMessages] = useState<Array<{ role: "user" | "assistant"; content: string; thinking?: string }>>([]);
+
+  // Image generation state
+  const [imgModel, setImgModel] = useState("dall-e-3");
+  const [imgPrompt, setImgPrompt] = useState("赛博朋克风格的企业级 AI 算力路由中枢架构图，深蓝与霓虹青色调");
+  const [imgSize, setImgSize] = useState("1024x1024");
+  const [imgQuality, setImgQuality] = useState("standard");
+  const [imgN, setImgN] = useState(1);
+  const [imgResult, setImgResult] = useState<ImageGenerationResponse | null>(null);
+
+  // Audio TTS & STT state
+  const [ttsModel, setTtsModel] = useState("tts-1");
+  const [ttsVoice, setTtsVoice] = useState("alloy");
+  const [ttsInput, setTtsInput] = useState("欢迎使用 FluxGate 企业级大模型统一多模态网关，语音合成与实时计费验证通过。");
+  const [ttsAudioUrl, setTtsAudioUrl] = useState("");
+  const [ttsBlob, setTtsBlob] = useState<Blob | null>(null);
+  const [sttModel, setSttModel] = useState("whisper-1");
+  const [sttFile, setSttFile] = useState<File | null>(null);
+  const [sttResult, setSttResult] = useState<AudioTranscriptionResponse | null>(null);
 
   // Chaos injection options for testing mock-upstream
   const [showChaos, setShowChaos] = useState(false);
@@ -99,14 +150,20 @@ export default function PlaygroundPage() {
   );
   const [rerankTopN, setRerankTopN] = useState(3);
   const [rerankResult, setRerankResult] = useState<RerankResponse | null>(null);
-  const [ragLoading, setRagLoading] = useState(false);
-  const [ragError, setRagError] = useState("");
+  const [actionLoading, setActionLoading] = useState(false);
+  const [actionError, setActionError] = useState("");
 
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     setApiKey(getSavedPlaygroundKey());
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (ttsAudioUrl) URL.revokeObjectURL(ttsAudioUrl);
+    };
+  }, [ttsAudioUrl]);
 
   const handleSendChat = async () => {
     if (!prompt.trim() || !apiKey.trim() || streaming) return;
@@ -185,6 +242,170 @@ export default function PlaygroundPage() {
     }
   };
 
+  const handleSendAnthropic = async () => {
+    if (!anthPrompt.trim() || !apiKey.trim() || streaming) return;
+    setSavedPlaygroundKey(apiKey.trim());
+
+    const nextHistory = [
+      ...anthMessages.map((m) => ({ role: m.role, content: m.content })),
+      { role: "user" as const, content: anthPrompt.trim() },
+    ];
+    setAnthMessages([...anthMessages, { role: "user", content: anthPrompt.trim() }, { role: "assistant", content: "" }]);
+    setAnthPrompt("");
+    setStreaming(true);
+
+    const ac = new AbortController();
+    abortRef.current = ac;
+
+    try {
+      await streamAnthropicMessages({
+        apiKey,
+        model: anthModel,
+        system: anthSystem,
+        messages: nextHistory,
+        stream,
+        maxTokens,
+        signal: ac.signal,
+        onDelta: (delta) => {
+          setAnthMessages((prev) => {
+            const copy = [...prev];
+            const last = copy[copy.length - 1];
+            copy[copy.length - 1] = { ...last, content: last.content + delta };
+            return copy;
+          });
+        },
+        onReasoningDelta: (rDelta) => {
+          setAnthMessages((prev) => {
+            const copy = [...prev];
+            const last = copy[copy.length - 1];
+            copy[copy.length - 1] = { ...last, thinking: (last.thinking || "") + rDelta };
+            return copy;
+          });
+        },
+        onTelemetry: (t) => setTelemetry(t),
+      });
+    } catch (err) {
+      if (ac.signal.aborted) {
+        setTelemetry((t) => ({ ...t, phase: "aborted" }));
+      } else {
+        const msg = err instanceof Error ? err.message : "请求失败";
+        setAnthMessages((prev) => {
+          const copy = [...prev];
+          copy[copy.length - 1] = { role: "assistant", content: `[Anthropic 请求异常] ${msg}` };
+          return copy;
+        });
+      }
+    } finally {
+      abortRef.current = null;
+      setStreaming(false);
+    }
+  };
+
+  const handleGenerateImages = async () => {
+    if (!apiKey.trim() || !imgPrompt.trim()) return;
+    setSavedPlaygroundKey(apiKey.trim());
+    setActionLoading(true);
+    setActionError("");
+    try {
+      const res = await callImageGenerations({
+        apiKey,
+        model: imgModel,
+        prompt: imgPrompt.trim(),
+        n: imgN,
+        size: imgSize,
+        quality: imgQuality,
+      });
+      setImgResult(res.data);
+      setTelemetry({
+        ...INITIAL_TELEMETRY,
+        phase: "settled",
+        requestId: res.requestId,
+        channelId: res.channelId,
+        provider: res.provider,
+        ttftMs: res.ttftMs,
+        totalElapsedMs: res.ttftMs,
+        completionTokens: res.data.data.length,
+        reservedQuota: res.reservedQuota,
+        settledQuota: res.reservedQuota,
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "文生图调用失败");
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleRunTTS = async () => {
+    if (!apiKey.trim() || !ttsInput.trim()) return;
+    setSavedPlaygroundKey(apiKey.trim());
+    setActionLoading(true);
+    setActionError("");
+    try {
+      const res = await callAudioSpeech({
+        apiKey,
+        model: ttsModel,
+        input: ttsInput.trim(),
+        voice: ttsVoice,
+      });
+      if (ttsAudioUrl) URL.revokeObjectURL(ttsAudioUrl);
+      const nextUrl = URL.createObjectURL(res.blob);
+      setTtsAudioUrl(nextUrl);
+      setTtsBlob(res.blob);
+      setTelemetry({
+        ...INITIAL_TELEMETRY,
+        phase: "settled",
+        requestId: res.requestId,
+        channelId: res.channelId,
+        provider: res.provider,
+        ttftMs: res.ttftMs,
+        totalElapsedMs: res.ttftMs,
+        promptTokens: ttsInput.trim().length,
+        reservedQuota: res.reservedQuota,
+        settledQuota: res.reservedQuota,
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "语音合成调用失败");
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleRunSTT = async (sourceBlob?: Blob, sourceFilename?: string) => {
+    const targetBlob = sourceBlob || sttFile || ttsBlob;
+    const targetName = sourceFilename || sttFile?.name || "tts-synthesized.wav";
+    if (!apiKey.trim() || !targetBlob) {
+      setActionError("请先上传音频文件或先执行左侧 TTS 合成音频");
+      return;
+    }
+    setSavedPlaygroundKey(apiKey.trim());
+    setActionLoading(true);
+    setActionError("");
+    try {
+      const res = await callAudioTranscriptions({
+        apiKey,
+        model: sttModel,
+        file: targetBlob,
+        filename: targetName,
+      });
+      setSttResult(res.data);
+      setTelemetry({
+        ...INITIAL_TELEMETRY,
+        phase: "settled",
+        requestId: res.requestId,
+        channelId: res.channelId,
+        provider: res.provider,
+        ttftMs: res.ttftMs,
+        totalElapsedMs: res.ttftMs,
+        promptTokens: Math.ceil(res.data.duration || 1),
+        reservedQuota: res.reservedQuota,
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "语音识别转写失败");
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   const handleRunEmbeddings = async () => {
     const inputs = embInput
       .split("\n")
@@ -192,8 +413,8 @@ export default function PlaygroundPage() {
       .filter(Boolean);
     if (!apiKey.trim() || inputs.length === 0) return;
     setSavedPlaygroundKey(apiKey.trim());
-    setRagLoading(true);
-    setRagError("");
+    setActionLoading(true);
+    setActionError("");
     try {
       const res = await callEmbeddings({ apiKey, model: "text-embedding-3-small", input: inputs });
       setEmbResult(res.data);
@@ -210,9 +431,9 @@ export default function PlaygroundPage() {
         reservedQuota: res.reservedQuota,
       });
     } catch (err) {
-      setRagError(err instanceof Error ? err.message : "向量化调用失败");
+      setActionError(err instanceof Error ? err.message : "向量化调用失败");
     } finally {
-      setRagLoading(false);
+      setActionLoading(false);
     }
   };
 
@@ -223,8 +444,8 @@ export default function PlaygroundPage() {
       .filter(Boolean);
     if (!apiKey.trim() || !rerankQuery.trim() || docs.length === 0) return;
     setSavedPlaygroundKey(apiKey.trim());
-    setRagLoading(true);
-    setRagError("");
+    setActionLoading(true);
+    setActionError("");
     try {
       const res = await callRerank({
         apiKey,
@@ -247,10 +468,15 @@ export default function PlaygroundPage() {
         reservedQuota: res.reservedQuota,
       });
     } catch (err) {
-      setRagError(err instanceof Error ? err.message : "重排序调用失败");
+      setActionError(err instanceof Error ? err.message : "重排序调用失败");
     } finally {
-      setRagLoading(false);
+      setActionLoading(false);
     }
+  };
+
+  const switchTab = (tab: EndpointTab) => {
+    setActionError("");
+    setEndpointMode(tab);
   };
 
   return (
@@ -258,9 +484,9 @@ export default function PlaygroundPage() {
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-white">多协议流式演练场</h1>
+            <h1 className="text-2xl font-semibold tracking-tight text-white">多协议与多模态演练场</h1>
             <p className="text-sm text-slate-400">
-              支持 Chat 对话 / Function Calling / 深度思考流、`/v1/embeddings` 向量化与 `/v1/rerank` 重排序实时调试
+              全面覆盖 OpenAI Chat、Claude 原生 <code className="text-slate-300">/v1/messages</code>（x-api-key）、文生图、TTS/STT 语音、Embeddings 与 Rerank
             </p>
           </div>
           {endpointMode === "chat" && (
@@ -280,43 +506,75 @@ export default function PlaygroundPage() {
         </div>
 
         {/* Endpoint Mode Tabs */}
-        <div className="inline-flex rounded-xl border border-slate-800 bg-[#0f1624] p-1 text-xs">
+        <div className="flex flex-wrap gap-1 rounded-xl border border-slate-800 bg-[#0f1624] p-1 text-xs">
           <button
             type="button"
-            onClick={() => setEndpointMode("chat")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-medium transition ${
+            onClick={() => switchTab("chat")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
               endpointMode === "chat" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-slate-200"
             }`}
           >
             <Sparkles className="h-3.5 w-3.5" />
-            Chat 对话 / Tool Calls
+            Chat 对话
           </button>
           <button
             type="button"
-            onClick={() => setEndpointMode("embeddings")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-medium transition ${
+            onClick={() => switchTab("anthropic")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+              endpointMode === "anthropic" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Terminal className="h-3.5 w-3.5" />
+            Claude 原生 (/v1/messages)
+          </button>
+          <button
+            type="button"
+            onClick={() => switchTab("images")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+              endpointMode === "images" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <ImageIcon className="h-3.5 w-3.5" />
+            文生图 (Images)
+          </button>
+          <button
+            type="button"
+            onClick={() => switchTab("audio")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+              endpointMode === "audio" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Volume2 className="h-3.5 w-3.5" />
+            语音合成 / 识别 (Audio)
+          </button>
+          <button
+            type="button"
+            onClick={() => switchTab("embeddings")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
               endpointMode === "embeddings" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-slate-200"
             }`}
           >
             <Layers className="h-3.5 w-3.5" />
-            Embeddings 向量化
+            Embeddings
           </button>
           <button
             type="button"
-            onClick={() => setEndpointMode("rerank")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-medium transition ${
+            onClick={() => switchTab("rerank")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
               endpointMode === "rerank" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-slate-200"
             }`}
           >
             <BrainCircuit className="h-3.5 w-3.5" />
-            Rerank 重排序
+            Rerank
           </button>
         </div>
 
         {/* Config Bar */}
         <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-800 bg-[#0f1624] p-3.5 md:grid-cols-12 text-xs">
-          <div className={endpointMode === "chat" ? "md:col-span-4" : "md:col-span-12"}>
-            <label className="mb-1 block text-slate-400">客户端 API 密钥 (sk-fg-...)</label>
+          <div className={endpointMode === "chat" || endpointMode === "anthropic" ? "md:col-span-4" : "md:col-span-12"}>
+            <label className="mb-1 block text-slate-400">
+              客户端 API 密钥 (sk-fg-...){endpointMode === "anthropic" ? " · 使用 x-api-key 请求头" : ""}
+            </label>
             <input
               type="password"
               value={apiKey}
@@ -360,6 +618,37 @@ export default function PlaygroundPage() {
                 <label className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-indigo-500/30 bg-indigo-500/10 py-1.5 text-indigo-200">
                   <input type="checkbox" checked={enableTools} onChange={(e) => setEnableTools(e.target.checked)} />
                   挂载示例工具
+                </label>
+              </div>
+            </>
+          )}
+          {endpointMode === "anthropic" && (
+            <>
+              <div className="md:col-span-4">
+                <label className="mb-1 block text-slate-400">Anthropic 入站目标模型</label>
+                <select
+                  value={anthModel}
+                  onChange={(e) => setAnthModel(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-1.5 text-slate-100"
+                >
+                  <option value="claude-3-5-sonnet">claude-3-5-sonnet（直连 Anthropic 渠道）</option>
+                  <option value="gpt-4o">gpt-4o（经 /v1/messages 跨协议转译至 OpenAI）</option>
+                  <option value="deepseek-reasoner">deepseek-reasoner（思维链反向封装 thinking_delta）</option>
+                </select>
+              </div>
+              <div className="md:col-span-2">
+                <label className="mb-1 block text-slate-400">Max Tokens</label>
+                <input
+                  type="number"
+                  value={maxTokens}
+                  onChange={(e) => setMaxTokens(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-1.5 text-slate-100"
+                />
+              </div>
+              <div className="flex items-end md:col-span-2">
+                <label className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#090d16] py-1.5 text-slate-200">
+                  <input type="checkbox" checked={stream} onChange={(e) => setStream(e.target.checked)} />
+                  Anthropic SSE 流
                 </label>
               </div>
             </>
@@ -493,6 +782,288 @@ export default function PlaygroundPage() {
               </div>
             )}
 
+            {endpointMode === "anthropic" && (
+              <div className="flex h-[540px] flex-col rounded-xl border border-slate-800 bg-[#0f1624]">
+                <div className="border-b border-slate-800 bg-[#090d16] p-3 text-xs">
+                  <div className="mb-1 flex items-center justify-between text-slate-400">
+                    <span>Anthropic System Prompt（支持 Claude Code CLI 原生接入格式）</span>
+                    <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
+                      POST /v1/messages · Header: x-api-key
+                    </span>
+                  </div>
+                  <input
+                    value={anthSystem}
+                    onChange={(e) => setAnthSystem(e.target.value)}
+                    className="w-full rounded border border-slate-800 bg-[#0c121e] px-2.5 py-1.5 text-slate-200 outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div className="flex-1 space-y-3 overflow-y-auto p-4">
+                  {anthMessages.length === 0 && (
+                    <div className="rounded-xl border border-dashed border-slate-800 p-6 text-center text-xs text-slate-500">
+                      本页直接通过 Anthropic 原生协议调用{" "}
+                      <code className="text-slate-300">/v1/messages</code>，
+                      既可直接命中 Claude 渠道，也可无缝容灾切换至 OpenAI/DeepSeek 渠道并实时反向输出标准{" "}
+                      <code className="text-slate-300">message_start → content_block_delta → message_stop</code> 事件流。
+                    </div>
+                  )}
+                  {anthMessages.map((m, idx) => (
+                    <div
+                      key={idx}
+                      className={`rounded-xl border px-3.5 py-2.5 text-sm leading-relaxed ${
+                        m.role === "user"
+                          ? "ml-10 border-indigo-500/30 bg-indigo-500/10 text-slate-100"
+                          : "mr-10 border-slate-800 bg-[#0c121e] text-slate-200"
+                      }`}
+                    >
+                      <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                        {m.role === "user" ? "User (Anthropic Block)" : "Claude Assistant"}
+                      </div>
+                      {m.thinking && (
+                        <div className="mb-2 rounded-lg border border-sky-500/20 bg-sky-500/5 px-3 py-2 text-xs text-sky-200">
+                          <div className="mb-1 font-semibold text-sky-300">Thinking Block (thinking_delta)</div>
+                          <div className="whitespace-pre-wrap">{m.thinking}</div>
+                        </div>
+                      )}
+                      <div className="whitespace-pre-wrap break-words">{m.content || (streaming ? "..." : "")}</div>
+                    </div>
+                  ))}
+                </div>
+                <div className="border-t border-slate-800 p-3">
+                  <div className="flex gap-2">
+                    <textarea
+                      rows={2}
+                      value={anthPrompt}
+                      onChange={(e) => setAnthPrompt(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          void handleSendAnthropic();
+                        }
+                      }}
+                      placeholder="向原生 /v1/messages 端点发送消息..."
+                      className="flex-1 resize-none rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleSendAnthropic()}
+                      disabled={!apiKey.trim() || streaming}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      发送 /v1/messages
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {endpointMode === "images" && (
+              <div className="space-y-4 rounded-xl border border-slate-800 bg-[#0f1624] p-4 text-xs">
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
+                  <div>
+                    <label className="mb-1 block font-medium text-slate-300">绘图模型</label>
+                    <select
+                      value={imgModel}
+                      onChange={(e) => setImgModel(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
+                    >
+                      <option value="dall-e-3">dall-e-3</option>
+                      <option value="gpt-image-1">gpt-image-1</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block font-medium text-slate-300">分辨率 Size</label>
+                    <select
+                      value={imgSize}
+                      onChange={(e) => setImgSize(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
+                    >
+                      <option value="1024x1024">1024x1024 (1.0x)</option>
+                      <option value="1024x1792">1024x1792 竖版 (1.5x)</option>
+                      <option value="1792x1024">1792x1024 横版 (1.5x)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block font-medium text-slate-300">画质 Quality</label>
+                    <select
+                      value={imgQuality}
+                      onChange={(e) => setImgQuality(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
+                    >
+                      <option value="standard">standard (1.0x)</option>
+                      <option value="hd">hd 高清 (2.0x)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block font-medium text-slate-300">生成张数 (N)</label>
+                    <select
+                      value={imgN}
+                      onChange={(e) => setImgN(Number(e.target.value))}
+                      className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-2 text-white"
+                    >
+                      <option value={1}>1 张</option>
+                      <option value={2}>2 张</option>
+                      <option value={3}>3 张</option>
+                      <option value={4}>4 张</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block font-medium text-slate-300">视觉生成提示词 (Prompt)</label>
+                  <textarea
+                    rows={3}
+                    value={imgPrompt}
+                    onChange={(e) => setImgPrompt(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-[#090d16] p-3 text-sm text-white outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div className="flex items-center justify-between">
+                  {actionError ? <span className="text-rose-300">{actionError}</span> : <span className="text-slate-500">按「张数 × 画质倍率 × 分辨率倍率 × 租户分组折扣」精确计量</span>}
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerateImages()}
+                    disabled={!apiKey.trim() || actionLoading}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
+                  >
+                    <ImageIcon className="h-3.5 w-3.5" />
+                    {actionLoading ? "生图中..." : "生成图片 (/v1/images/generations)"}
+                  </button>
+                </div>
+                {imgResult && (
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    {imgResult.data.map((item, i) => {
+                      const src = item.url || (item.b64_json ? `data:image/png;base64,${item.b64_json}` : "");
+                      return (
+                        <div key={i} className="overflow-hidden rounded-xl border border-slate-800 bg-[#090d16]">
+                          {src && <img src={src} alt={`generated-${i}`} className="w-full object-cover" />}
+                          {item.revised_prompt && (
+                            <div className="p-2.5 text-[11px] text-slate-300">{item.revised_prompt}</div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {endpointMode === "audio" && (
+              <div className="space-y-4 text-xs">
+                {actionError && (
+                  <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-rose-200">{actionError}</div>
+                )}
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  {/* TTS */}
+                  <div className="space-y-3 rounded-xl border border-slate-800 bg-[#0f1624] p-4">
+                    <div className="flex items-center gap-2 font-semibold text-white">
+                      <Volume2 className="h-4 w-4 text-indigo-400" />
+                      语音合成 TTS (<code className="text-indigo-300">/v1/audio/speech</code>)
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="mb-1 block text-slate-400">TTS 模型</label>
+                        <select
+                          value={ttsModel}
+                          onChange={(e) => setTtsModel(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-1.5 text-white"
+                        >
+                          <option value="tts-1">tts-1 (7,500 mq/1K字符)</option>
+                          <option value="tts-1-hd">tts-1-hd (15,000 mq/1K字符)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-slate-400">音色 Voice</label>
+                        <select
+                          value={ttsVoice}
+                          onChange={(e) => setTtsVoice(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-1.5 text-white"
+                        >
+                          <option value="alloy">alloy</option>
+                          <option value="nova">nova</option>
+                          <option value="shimmer">shimmer</option>
+                          <option value="echo">echo</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-slate-400">待合成文本（当前 {ttsInput.length} 字符）</label>
+                      <textarea
+                        rows={4}
+                        value={ttsInput}
+                        onChange={(e) => setTtsInput(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-[#090d16] p-2.5 text-slate-100 outline-none focus:border-indigo-500"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleRunTTS()}
+                      disabled={!apiKey.trim() || actionLoading}
+                      className="w-full rounded-lg bg-indigo-600 py-2 font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
+                    >
+                      {actionLoading ? "合成音频流中..." : "合成二进制音频流"}
+                    </button>
+                    {ttsAudioUrl && (
+                      <div className="space-y-2 rounded-lg border border-slate-800 bg-[#090d16] p-3">
+                        <audio controls src={ttsAudioUrl} className="w-full" />
+                        <button
+                          type="button"
+                          onClick={() => void handleRunSTT(ttsBlob || undefined, "tts-synthesized.wav")}
+                          className="w-full rounded-lg border border-emerald-500/40 bg-emerald-500/10 py-1.5 font-medium text-emerald-200 hover:bg-emerald-500/20"
+                        >
+                          一键将生成的音频送入 Whisper STT 验证闭环 →
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* STT */}
+                  <div className="space-y-3 rounded-xl border border-slate-800 bg-[#0f1624] p-4">
+                    <div className="flex items-center gap-2 font-semibold text-white">
+                      <Mic className="h-4 w-4 text-sky-400" />
+                      语音转文字 STT (<code className="text-sky-300">/v1/audio/transcriptions</code>)
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-slate-400">STT 识别模型</label>
+                      <select
+                        value={sttModel}
+                        onChange={(e) => setSttModel(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-1.5 text-white"
+                      >
+                        <option value="whisper-1">whisper-1 (50 mq/秒)</option>
+                      </select>
+                    </div>
+                    <label className="flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-slate-700 bg-[#090d16] p-5 text-slate-400 hover:border-indigo-500/60 hover:text-slate-200">
+                      <Upload className="h-5 w-5" />
+                      <span>{sttFile ? `已选文件：${sttFile.name} (${sttFile.size} B)` : "点击选择本地 .wav / .mp3 音频文件（≤25MB）"}</span>
+                      <input
+                        type="file"
+                        accept="audio/*"
+                        className="hidden"
+                        onChange={(e) => setSttFile(e.target.files?.[0] || null)}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => void handleRunSTT()}
+                      disabled={!apiKey.trim() || actionLoading || (!sttFile && !ttsBlob)}
+                      className="w-full rounded-lg bg-sky-600 py-2 font-semibold text-white hover:bg-sky-500 disabled:opacity-40"
+                    >
+                      {actionLoading ? "上传转写中..." : "上传 Multipart 执行转写"}
+                    </button>
+                    {sttResult && (
+                      <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#090d16] p-3">
+                        <div className="flex items-center justify-between text-[11px] text-emerald-300">
+                          <span>转写文本结果</span>
+                          <span className="font-mono">duration: {sttResult.duration ?? "-"}s</span>
+                        </div>
+                        <p className="text-slate-100 leading-relaxed">{sttResult.text}</p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
             {endpointMode === "embeddings" && (
               <div className="space-y-4 rounded-xl border border-slate-800 bg-[#0f1624] p-4 text-xs">
                 <div>
@@ -507,15 +1078,15 @@ export default function PlaygroundPage() {
                   />
                 </div>
                 <div className="flex items-center justify-between">
-                  {ragError ? <span className="text-rose-300">{ragError}</span> : <span />}
+                  {actionError ? <span className="text-rose-300">{actionError}</span> : <span />}
                   <button
                     type="button"
                     onClick={() => void handleRunEmbeddings()}
-                    disabled={!apiKey.trim() || ragLoading}
+                    disabled={!apiKey.trim() || actionLoading}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
                   >
                     <Layers className="h-3.5 w-3.5" />
-                    {ragLoading ? "计算中..." : "生成向量 (/v1/embeddings)"}
+                    {actionLoading ? "计算中..." : "生成向量 (/v1/embeddings)"}
                   </button>
                 </div>
                 {embResult && (
@@ -573,15 +1144,15 @@ export default function PlaygroundPage() {
                   />
                 </div>
                 <div className="flex items-center justify-between">
-                  {ragError ? <span className="text-rose-300">{ragError}</span> : <span />}
+                  {actionError ? <span className="text-rose-300">{actionError}</span> : <span />}
                   <button
                     type="button"
                     onClick={() => void handleRunRerank()}
-                    disabled={!apiKey.trim() || ragLoading}
+                    disabled={!apiKey.trim() || actionLoading}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
                   >
                     <BrainCircuit className="h-3.5 w-3.5" />
-                    {ragLoading ? "重排中..." : "执行重排序 (/v1/rerank)"}
+                    {actionLoading ? "重排中..." : "执行重排序 (/v1/rerank)"}
                   </button>
                 </div>
                 {rerankResult && (
@@ -644,10 +1215,10 @@ export default function PlaygroundPage() {
             </div>
 
             <div className="rounded-xl border border-slate-800 bg-[#0f1624] p-4 text-xs">
-              <div className="mb-2.5 font-semibold text-white">流式延迟与 Token 计量</div>
+              <div className="mb-2.5 font-semibold text-white">延迟与计量单元</div>
               <dl className="space-y-2 tabular-nums">
                 <div className="flex justify-between">
-                  <dt className="text-slate-400">TTFT（首字延迟）</dt>
+                  <dt className="text-slate-400">TTFT / 响应耗时</dt>
                   <dd className="font-semibold text-sky-300">{telemetry.ttftMs} ms</dd>
                 </div>
                 <div className="flex justify-between">
@@ -659,9 +1230,9 @@ export default function PlaygroundPage() {
                   <dd className="text-slate-200">{telemetry.totalElapsedMs} ms</dd>
                 </div>
                 <div className="flex justify-between border-t border-slate-800 pt-2">
-                  <dt className="text-slate-400">Token（输入 + 输出 = 合计）</dt>
+                  <dt className="text-slate-400">输入 + 输出计量</dt>
                   <dd className="font-medium text-white">
-                    {telemetry.promptTokens} + {telemetry.completionTokens} = {telemetry.totalTokens}
+                    {telemetry.promptTokens} + {telemetry.completionTokens} = {telemetry.totalTokens || telemetry.promptTokens + telemetry.completionTokens}
                   </dd>
                 </div>
               </dl>

@@ -306,22 +306,31 @@ $$\text{Cost}(c) = \frac{\left(\text{EWMA\_TTFT}_c + 20 \times \text{EWMA\_TPOT}
 
 ### 8.1 核心 REST API 清单
 - **数据面转发**：
-  - `POST /v1/chat/completions`（兼容 OpenAI SDK 流式/非流式，响应头额外注入 `X-FluxGate-Request-Id`、`X-FluxGate-Channel-Id`、`X-FluxGate-TTFT-Ms` 供 Playground 与调用方观测）
+  - `POST /v1/chat/completions`（兼容 OpenAI SDK 流式/非流式，响应头额外注入 `X-FluxGate-Request-Id`、`X-FluxGate-Channel-Id`、`X-FluxGate-TTFT-Ms`、`X-FluxGate-Reserved-Quota`）
+  - `POST /v1/messages`（Stage 7C：原生 Anthropic Messages 协议，兼容 `x-api-key` 与 `Authorization: Bearer` 鉴权，支持 Anthropic ↔ OpenAI 双向实时转译与跨协议故障转移）
+  - `POST /v1/embeddings` 与 `POST /v1/rerank`（Stage 6A：向量化与 RAG 文档重排序）
+  - `POST /v1/images/generations`、`POST /v1/audio/speech`、`POST /v1/audio/transcriptions`（Stage 7C：文生图按张/分辨率计费、TTS 二进制音频流透传与按千字符计费、STT Multipart 上传与按秒计费）
   - `GET /v1/models`（返回当前 API Key 所属分组可用模型列表）
+- **观测与监控**：
+  - `GET /metrics`（Stage 7B：标准 Prometheus Exposition 文本指标）
 - **控制面管理（`/api/admin/*`，JWT 鉴权）**：
   - `POST /api/admin/auth/login`
-  - `GET | POST | PATCH /api/admin/tenants`（含额度授信充值接口 `POST /api/admin/tenants/:id/grant`）
-  - `GET | POST | PATCH | DELETE /api/admin/api-keys`
-  - `GET | POST | PATCH | DELETE /api/admin/channels`（含手动摘流/恢复熔断接口 `POST /api/admin/channels/:id/reset-breaker`）
-  - `GET /api/admin/channels/runtime-stats`（实时返回各渠道内存 EWMA TTFT/TPOT、活跃流数、三级熔断状态）
+  - `GET | POST | PATCH /api/admin/tenants`（含周期预算字段与额度授信充值 `POST /api/admin/tenants/{id}/grant`）
+  - `GET | POST | PATCH | DELETE /api/admin/api-keys`（含独立周期预算字段）
+  - `GET | POST | PATCH | DELETE /api/admin/channels`（含手动恢复熔断 `POST /api/admin/channels/{id}/reset-breaker`）
+  - `GET /api/admin/channels/runtime-stats`（实时返回各渠道 EWMA TTFT/TPOT、活跃流数、三级熔断与集群同步状态）
+  - `GET | POST | DELETE /api/admin/pricings`（动态模型计费管理，支持 `chat`/`embedding`/`rerank`/`image`/`audio_tts`/`audio_stt`）
   - `GET /api/admin/metrics/overview`（时间序列聚合：QPS、Token 消耗、P50/P95/P99 TTFT、渠道分布）
-  - `GET /api/admin/logs`（多条件游标分页查询审计日志与资金流水）
+  - `GET /api/admin/logs` 与 `GET /api/admin/logs/{request_id}`（全链路排障回放、上游 `attempts_json` 轨迹、脱敏请求/响应摘要与 `rejected` 拦截记录）
+  - `GET | POST /api/admin/alerts/rules`、`DELETE /api/admin/alerts/rules/{id}`、`POST /api/admin/alerts/rules/{id}/test`、`POST /api/admin/alerts/evaluate`、`GET /api/admin/alerts/events`（内置主动告警引擎与飞书/钉钉/企微 Webhook）
 
-### 8.2 前端四大核心视图（`web/`）
+### 8.2 前端六大核心视图（`web/`）
 1. **`/dashboard` 全局可观测大盘**：核心 KPI 卡片 + Recharts 双轴趋势图（请求吞吐 / Token 消耗速率 / P50 & P95 & P99 TTFT 对比折线）。
-2. **`/channels` 渠道负载与熔断态势矩阵**：可视化展示各渠道 `Priority/Weight`、实时 `EWMA TTFT`、`In-flight` 并发进度条、三级熔断状态徽章（`Closed` 绿 / `Cooling 429` 黄及倒计时 / `Open` 橙 / `HardTripped` 红），支持一键恢复与热改权重。
-3. **`/tenants` 租户与 API Key 账本中心**：签发带掩码的 `sk-fg-xxxx` 密钥，配置 RPM/TPM/并发阈值，同屏实时对比展示 **「Redis 可用余额 / 在途冻结余额 / MySQL 已结算账本流水」**。
-4. **`/playground` 实时流式调试台**：原生 `fetch + ReadableStream` 流式 Markdown 渲染，右侧 Telemetry 面板实时跳动展示本次请求的 **命中渠道、重试次数、TTFT 首字耗时、TPOT 速率、预冻微元 $\rightarrow$ 实扣微元退补明细**。
+2. **`/channels` 渠道负载与熔断态势矩阵**：可视化展示各渠道 `Priority/Weight`、实时 `EWMA TTFT`、`In-flight` 并发进度条、三级熔断与 Redis 集群同步状态徽章，支持热更新全类型模型计费目录。
+3. **`/tenants` 租户与 API Key 账本中心**：签发带掩码的 `sk-fg-xxxx` 密钥，配置 RPM/TPM/并发与日/月自动重置周期预算（进度条 + 下次重置倒计时），实时展示 **「Redis 可用 / 冻结 / 周期消耗」**。
+4. **`/logs` 全链路排障审计中心**：按状态分类（异常 / 慢响应 / 重试）、租户、渠道、模型与 `request_id` 检索，右滑抽屉透视脱敏请求响应与 `attempts_json` 多渠道 Failover 时间轴。
+5. **`/alerts` 主动告警规则与推送记录**：配置熔断/错误率/预算告警规则，管理冷却窗口，测试并追踪飞书/钉钉/企微/通用 Webhook 发送回执。
+6. **`/playground` 多协议与多模态调试台**：支持 OpenAI Chat、Claude 原生 `/v1/messages`（`x-api-key`）、文生图 `/v1/images/generations`、TTS/STT 语音闭环、Embeddings 与 Rerank，右侧 Telemetry 实时显示延迟与两阶段配额流水。
 
 ---
 

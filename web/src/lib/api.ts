@@ -2,12 +2,14 @@ import type {
   APIKey,
   AlertEvent,
   AlertRule,
+  AudioTranscriptionResponse,
   Channel,
   ChannelRuntimeStat,
   ChatMessage,
   CreateAPIKeyResponse,
   EmbeddingResponse,
   HealthStatus,
+  ImageGenerationResponse,
   MetricsOverview,
   ModelPricing,
   QuotaLedgerEntry,
@@ -678,6 +680,282 @@ export async function callRerank(params: {
   };
 }
 
+export async function streamAnthropicMessages(params: {
+  apiKey: string;
+  model: string;
+  system?: string;
+  messages: Array<{ role: "user" | "assistant"; content: string }>;
+  stream: boolean;
+  maxTokens?: number;
+  signal?: AbortSignal;
+  onDelta: (deltaText: string) => void;
+  onReasoningDelta?: (reasoningText: string) => void;
+  onTelemetry: (telemetry: StreamTelemetry) => void;
+}): Promise<StreamTelemetry> {
+  const startedAt = performance.now();
+  const telemetry: StreamTelemetry = {
+    phase: "reserving",
+    requestId: "",
+    channelId: 0,
+    provider: "",
+    retryCount: 0,
+    ttftMs: 0,
+    tpotMs: 0,
+    totalElapsedMs: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    reservedQuota: 0,
+    settledQuota: 0,
+    refundedQuota: 0,
+  };
+  params.onTelemetry({ ...telemetry });
+
+  const body: Record<string, unknown> = {
+    model: params.model,
+    max_tokens: params.maxTokens && params.maxTokens > 0 ? params.maxTokens : 512,
+    stream: params.stream,
+    messages: params.messages,
+  };
+  if (params.system?.trim()) {
+    body.system = params.system.trim();
+  }
+
+  const resp = await fetch(`${API_BASE}/v1/messages`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": params.apiKey.trim(),
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify(body),
+    signal: params.signal,
+  });
+
+  telemetry.requestId = resp.headers.get("X-FluxGate-Request-Id") || "";
+  telemetry.channelId = Number(resp.headers.get("X-FluxGate-Channel-Id") || 0);
+  telemetry.provider = resp.headers.get("X-FluxGate-Provider") || "";
+  telemetry.retryCount = Number(resp.headers.get("X-FluxGate-Retry-Count") || 0);
+  telemetry.ttftMs = Number(resp.headers.get("X-FluxGate-TTFT-Ms") || 0);
+  telemetry.reservedQuota = Number(resp.headers.get("X-FluxGate-Reserved-Quota") || 0);
+
+  if (!resp.ok) {
+    const errText = await resp.text();
+    let msg = `HTTP ${resp.status}`;
+    try {
+      const parsed = JSON.parse(errText) as { error?: { message?: string } };
+      msg = parsed.error?.message || msg;
+    } catch {
+      if (errText) msg = errText;
+    }
+    telemetry.phase = "error";
+    telemetry.errorMessage = msg;
+    telemetry.totalElapsedMs = Math.round(performance.now() - startedAt);
+    params.onTelemetry({ ...telemetry });
+    throw new Error(msg);
+  }
+
+  if (!params.stream) {
+    const data = (await resp.json()) as {
+      content?: Array<{ type: string; text?: string; thinking?: string }>;
+      usage?: { input_tokens?: number; output_tokens?: number };
+    };
+    for (const blk of data.content || []) {
+      if (blk.type === "thinking" && blk.thinking && params.onReasoningDelta) {
+        params.onReasoningDelta(blk.thinking);
+      } else if (blk.type === "text" && blk.text) {
+        params.onDelta(blk.text);
+      }
+    }
+    telemetry.promptTokens = data.usage?.input_tokens || 0;
+    telemetry.completionTokens = data.usage?.output_tokens || 0;
+    telemetry.totalTokens = telemetry.promptTokens + telemetry.completionTokens;
+    telemetry.totalElapsedMs = Math.round(performance.now() - startedAt);
+    telemetry.settledQuota = calculateEstimatedQuota(params.model, "default", telemetry.promptTokens, telemetry.completionTokens);
+    telemetry.refundedQuota = Math.max(0, telemetry.reservedQuota - telemetry.settledQuota);
+    telemetry.phase = "settled";
+    params.onTelemetry({ ...telemetry });
+    return telemetry;
+  }
+
+  telemetry.phase = "streaming";
+  params.onTelemetry({ ...telemetry });
+
+  const reader = resp.body?.getReader();
+  if (!reader) {
+    throw new Error("当前浏览器响应不支持流式读取");
+  }
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let firstDeltaAt = 0;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? "";
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (!payload) continue;
+
+      let ev: {
+        type?: string;
+        message?: { usage?: { input_tokens?: number } };
+        delta?: { type?: string; text?: string; thinking?: string };
+        usage?: { output_tokens?: number };
+        error?: { message?: string };
+      } | null = null;
+      try {
+        ev = JSON.parse(payload);
+      } catch {
+        continue;
+      }
+      if (!ev) continue;
+      if (ev.type === "error" || ev.error?.message) {
+        throw new Error(ev.error?.message || "Anthropic SSE stream error");
+      }
+      if (ev.type === "message_start" && ev.message?.usage?.input_tokens) {
+        telemetry.promptTokens = ev.message.usage.input_tokens;
+      } else if (ev.type === "content_block_delta" && ev.delta) {
+        if (firstDeltaAt === 0) {
+          firstDeltaAt = performance.now();
+          if (telemetry.ttftMs === 0) {
+            telemetry.ttftMs = Math.round(firstDeltaAt - startedAt);
+          }
+        }
+        if (ev.delta.type === "thinking_delta" && ev.delta.thinking && params.onReasoningDelta) {
+          params.onReasoningDelta(ev.delta.thinking);
+        } else if (ev.delta.type === "text_delta" && ev.delta.text) {
+          params.onDelta(ev.delta.text);
+        }
+      } else if (ev.type === "message_delta" && ev.usage?.output_tokens !== undefined) {
+        telemetry.completionTokens = ev.usage.output_tokens;
+      }
+      telemetry.totalTokens = telemetry.promptTokens + telemetry.completionTokens;
+      telemetry.totalElapsedMs = Math.round(performance.now() - startedAt);
+      const elapsedGen = firstDeltaAt > 0 ? performance.now() - firstDeltaAt : 0;
+      telemetry.tpotMs =
+        telemetry.completionTokens > 0 && elapsedGen > 0
+          ? Number((elapsedGen / telemetry.completionTokens).toFixed(1))
+          : 0;
+      params.onTelemetry({ ...telemetry });
+    }
+  }
+
+  telemetry.totalElapsedMs = Math.round(performance.now() - startedAt);
+  telemetry.settledQuota = calculateEstimatedQuota(params.model, "default", telemetry.promptTokens, telemetry.completionTokens);
+  telemetry.refundedQuota = Math.max(0, telemetry.reservedQuota - telemetry.settledQuota);
+  telemetry.phase = "settled";
+  params.onTelemetry({ ...telemetry });
+  return telemetry;
+}
+
+export async function callImageGenerations(params: {
+  apiKey: string;
+  model: string;
+  prompt: string;
+  n: number;
+  size: string;
+  quality: string;
+}): Promise<{ data: ImageGenerationResponse; requestId: string; channelId: number; provider: string; ttftMs: number; reservedQuota: number }> {
+  const resp = await fetch(`${API_BASE}/v1/images/generations`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${params.apiKey.trim()}`,
+    },
+    body: JSON.stringify({
+      model: params.model,
+      prompt: params.prompt,
+      n: params.n,
+      size: params.size,
+      quality: params.quality,
+      response_format: "url",
+    }),
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(text || `HTTP ${resp.status}`);
+  }
+  return {
+    data: JSON.parse(text) as ImageGenerationResponse,
+    requestId: resp.headers.get("X-FluxGate-Request-Id") || "",
+    channelId: Number(resp.headers.get("X-FluxGate-Channel-Id") || 0),
+    provider: resp.headers.get("X-FluxGate-Provider") || "",
+    ttftMs: Number(resp.headers.get("X-FluxGate-TTFT-Ms") || 0),
+    reservedQuota: Number(resp.headers.get("X-FluxGate-Reserved-Quota") || 0),
+  };
+}
+
+export async function callAudioSpeech(params: {
+  apiKey: string;
+  model: string;
+  input: string;
+  voice: string;
+}): Promise<{ blob: Blob; contentType: string; requestId: string; channelId: number; provider: string; ttftMs: number; reservedQuota: number }> {
+  const resp = await fetch(`${API_BASE}/v1/audio/speech`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${params.apiKey.trim()}`,
+    },
+    body: JSON.stringify({
+      model: params.model,
+      input: params.input,
+      voice: params.voice,
+    }),
+  });
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(errText || `HTTP ${resp.status}`);
+  }
+  return {
+    blob: await resp.blob(),
+    contentType: resp.headers.get("Content-Type") || "audio/wav",
+    requestId: resp.headers.get("X-FluxGate-Request-Id") || "",
+    channelId: Number(resp.headers.get("X-FluxGate-Channel-Id") || 0),
+    provider: resp.headers.get("X-FluxGate-Provider") || "",
+    ttftMs: Number(resp.headers.get("X-FluxGate-TTFT-Ms") || 0),
+    reservedQuota: Number(resp.headers.get("X-FluxGate-Reserved-Quota") || 0),
+  };
+}
+
+export async function callAudioTranscriptions(params: {
+  apiKey: string;
+  model: string;
+  file: Blob;
+  filename: string;
+}): Promise<{ data: AudioTranscriptionResponse; requestId: string; channelId: number; provider: string; ttftMs: number; reservedQuota: number }> {
+  const form = new FormData();
+  form.append("model", params.model);
+  form.append("response_format", "verbose_json");
+  form.append("file", params.file, params.filename);
+
+  const resp = await fetch(`${API_BASE}/v1/audio/transcriptions`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${params.apiKey.trim()}`,
+    },
+    body: form,
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(text || `HTTP ${resp.status}`);
+  }
+  return {
+    data: JSON.parse(text) as AudioTranscriptionResponse,
+    requestId: resp.headers.get("X-FluxGate-Request-Id") || "",
+    channelId: Number(resp.headers.get("X-FluxGate-Channel-Id") || 0),
+    provider: resp.headers.get("X-FluxGate-Provider") || "",
+    ttftMs: Number(resp.headers.get("X-FluxGate-TTFT-Ms") || 0),
+    reservedQuota: Number(resp.headers.get("X-FluxGate-Reserved-Quota") || 0),
+  };
+}
+
 export async function bootstrapDemoTopology(): Promise<{ rawKey: string; channelsCreated: number }> {
   const existingChannels = await listChannels();
   let created = 0;
@@ -687,7 +965,19 @@ export async function bootstrapDemoTopology(): Promise<{ rawKey: string; channel
       provider_type: "openai",
       base_url: "http://127.0.0.1:19090",
       api_key: "sk-mock-openai-primary",
-      models: ["gpt-4o", "gpt-4o-mini", "deepseek-chat", "deepseek-reasoner", "text-embedding-3-small", "bge-reranker-v2-m3"],
+      models: [
+        "gpt-4o",
+        "gpt-4o-mini",
+        "deepseek-chat",
+        "deepseek-reasoner",
+        "text-embedding-3-small",
+        "bge-reranker-v2-m3",
+        "dall-e-3",
+        "gpt-image-1",
+        "tts-1",
+        "tts-1-hd",
+        "whisper-1",
+      ],
       tier_groups: ["default", "vip", "enterprise"],
       priority: 10,
       weight: 100,

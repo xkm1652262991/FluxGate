@@ -639,11 +639,19 @@ export default function ChannelsPage() {
                     onChange={(e) => setPricingModal({ ...pricingModal, model_type: e.target.value })}
                     className="w-full rounded-lg border border-slate-700 bg-[#090d16] px-3 py-2 text-white"
                   >
-                    <option value="chat">chat</option>
-                    <option value="embedding">embedding</option>
-                    <option value="rerank">rerank</option>
+                    <option value="chat">chat (文本对话按千Token)</option>
+                    <option value="embedding">embedding (向量化按千Token)</option>
+                    <option value="rerank">rerank (重排序按千Token)</option>
+                    <option value="image">image (文生图按张/per_call_micro)</option>
+                    <option value="audio_tts">audio_tts (语音合成按千字符)</option>
+                    <option value="audio_stt">audio_stt (语音识别按千秒)</option>
                   </select>
                 </div>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-[#090d16] px-3 py-2 text-[11px] text-slate-400">
+                计费口径提示：<code className="text-slate-200">image</code> 读取「按次固定费」作为标准图单价（高清 HD ×2.0）；
+                <code className="text-slate-200">audio_tts</code> 将「输入单价」作为每千字符单价；
+                <code className="text-slate-200">audio_stt</code> 将「输入单价」作为每千秒音频单价（如 50,000 = 50 mq/秒）。
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>

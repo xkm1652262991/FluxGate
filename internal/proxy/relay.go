@@ -99,12 +99,16 @@ func (h *RelayHandler) SetMetrics(m *observability.Registry) {
 
 func (h *RelayHandler) authenticate(r *http.Request) (*domain.APIKey, *domain.Tenant, *domain.GatewayError) {
 	rawAuth := strings.TrimSpace(r.Header.Get("Authorization"))
-	if rawAuth == "" {
-		return nil, nil, domain.ErrUnauthorized("missing Authorization Bearer API key")
-	}
-	rawKey := rawAuth
-	if len(rawAuth) >= 7 && strings.EqualFold(rawAuth[:7], "Bearer ") {
-		rawKey = strings.TrimSpace(rawAuth[7:])
+	rawKey := ""
+	if rawAuth != "" {
+		rawKey = rawAuth
+		if len(rawAuth) >= 7 && strings.EqualFold(rawAuth[:7], "Bearer ") {
+			rawKey = strings.TrimSpace(rawAuth[7:])
+		}
+	} else if xKey := strings.TrimSpace(r.Header.Get("x-api-key")); xKey != "" {
+		rawKey = xKey
+	} else {
+		return nil, nil, domain.ErrUnauthorized("missing Authorization Bearer or x-api-key header")
 	}
 	if rawKey == "" {
 		return nil, nil, domain.ErrUnauthorized("empty API key")
@@ -198,11 +202,24 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	if endpoint == "" {
 		endpoint = "/v1/chat/completions"
 	}
-	reqSummary := summarizeChatRequest(&req)
+	h.relayChatCore(w, r, reqStart, reqID, endpoint, &req, false, defaultGatewayErrorWriter)
+}
+
+func (h *RelayHandler) relayChatCore(
+	w http.ResponseWriter,
+	r *http.Request,
+	reqStart time.Time,
+	reqID string,
+	endpoint string,
+	req *domain.ChatCompletionRequest,
+	anthropicInbound bool,
+	errWriter func(http.ResponseWriter, *domain.GatewayError),
+) {
+	reqSummary := summarizeChatRequest(req)
 	estPromptTokens := EstimatePromptTokens(req.Messages, req.Tools)
-	adm, ok := h.admitRequest(w, r, reqID, reqStart, endpoint, req.Model, reqSummary, estPromptTokens, func(mp *domain.ModelPricing) int64 {
-		return EstimateReserveQuota(&req, "", estPromptTokens, mp)
-	})
+	adm, ok := h.admitRequestWithWriter(w, r, reqID, reqStart, endpoint, req.Model, reqSummary, estPromptTokens, func(mp *domain.ModelPricing) int64 {
+		return EstimateReserveQuota(req, "", estPromptTokens, mp)
+	}, errWriter)
 	if !ok {
 		return
 	}
@@ -261,7 +278,7 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 			continue
 		}
 
-		upReq, actualModel, err := adp.BuildRequest(r.Context(), ch, plainKey, &req)
+		upReq, actualModel, err := adp.BuildRequest(r.Context(), ch, plainKey, req)
 		if err != nil {
 			lastErr = domain.ErrUpstreamFailure("failed to build upstream request", err)
 			attempts = append(attempts, domain.AttemptTrace{
@@ -345,11 +362,11 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		}
 
 		if !req.Stream {
-			h.handleNonStreamSuccess(w, r, resp, adp, ch, tenant, key, mp, req, endpoint, actualModel, reqID, estPromptTokens, reservedQuota, retryCount, attemptStart, reqStart, reqSummary, attempts)
+			h.handleNonStreamSuccess(w, r, resp, adp, ch, tenant, key, mp, *req, endpoint, actualModel, reqID, estPromptTokens, reservedQuota, retryCount, attemptStart, reqStart, reqSummary, attempts, anthropicInbound, errWriter)
 			return
 		}
 
-		completed, streamErr, attemptTrace := h.handleStreamAttempt(w, r, resp, adp, ch, tenant, key, mp, req, endpoint, actualModel, reqID, estPromptTokens, reservedQuota, retryCount, attempt+1, attemptStart, reqStart, reqSummary, attempts)
+		completed, streamErr, attemptTrace := h.handleStreamAttempt(w, r, resp, adp, ch, tenant, key, mp, *req, endpoint, actualModel, reqID, estPromptTokens, reservedQuota, retryCount, attempt+1, attemptStart, reqStart, reqSummary, attempts, anthropicInbound)
 		if completed {
 			return
 		}
@@ -361,7 +378,7 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		retryCount++
 	}
 
-	h.finishFailedRequest(w, reqID, tenant.ID, key.ID, endpoint, req.Model, req.Stream, reservedQuota, retryCount, reqStart, reqSummary, attempts, lastErr)
+	h.finishFailedRequestWithWriter(w, reqID, tenant.ID, key.ID, endpoint, req.Model, req.Stream, reservedQuota, retryCount, reqStart, reqSummary, attempts, lastErr, errWriter)
 }
 
 func ensureRequestID(w http.ResponseWriter, r *http.Request) string {
@@ -371,6 +388,12 @@ func ensureRequestID(w http.ResponseWriter, r *http.Request) string {
 		w.Header().Set("X-FluxGate-Request-Id", reqID)
 	}
 	return reqID
+}
+
+func defaultGatewayErrorWriter(w http.ResponseWriter, gErr *domain.GatewayError) {
+	if gErr != nil {
+		gErr.WriteJSON(w)
+	}
 }
 
 func (h *RelayHandler) admitRequest(
@@ -384,30 +407,48 @@ func (h *RelayHandler) admitRequest(
 	estPromptTokens int,
 	calcReserve func(mp *domain.ModelPricing) int64,
 ) (*admittedRequest, bool) {
+	return h.admitRequestWithWriter(w, r, reqID, reqStart, endpoint, model, reqSummary, estPromptTokens, calcReserve, defaultGatewayErrorWriter)
+}
+
+func (h *RelayHandler) admitRequestWithWriter(
+	w http.ResponseWriter,
+	r *http.Request,
+	reqID string,
+	reqStart time.Time,
+	endpoint string,
+	model string,
+	reqSummary string,
+	estPromptTokens int,
+	calcReserve func(mp *domain.ModelPricing) int64,
+	errWriter func(http.ResponseWriter, *domain.GatewayError),
+) (*admittedRequest, bool) {
+	if errWriter == nil {
+		errWriter = defaultGatewayErrorWriter
+	}
 	key, tenant, gErr := h.authenticate(r)
 	if gErr != nil {
 		if h.metrics != nil {
 			h.metrics.IncRejection(gErr.Code)
 		}
-		gErr.WriteJSON(w)
+		errWriter(w, gErr)
 		return nil, false
 	}
 	if len(key.AllowedModels) > 0 && !slices.Contains(key.AllowedModels, model) {
 		msg := fmt.Sprintf("model %q is not allowed for this API key", model)
 		h.recordRejection(reqID, tenant.ID, key.ID, endpoint, model, reqStart, http.StatusForbidden, "model_not_allowed", msg, reqSummary)
-		domain.ErrForbidden("model_not_allowed", msg).WriteJSON(w)
+		errWriter(w, domain.ErrForbidden("model_not_allowed", msg))
 		return nil, false
 	}
 
 	if h.quotaMgr == nil {
 		if tenant.AvailableQuota() <= 0 {
 			h.recordRejection(reqID, tenant.ID, key.ID, endpoint, model, reqStart, http.StatusPaymentRequired, "insufficient_quota", "tenant quota exhausted", reqSummary)
-			domain.ErrInsufficientQuota("tenant quota exhausted").WriteJSON(w)
+			errWriter(w, domain.ErrInsufficientQuota("tenant quota exhausted"))
 			return nil, false
 		}
 		if !key.IsUnlimited() && key.UsedQuota >= key.QuotaLimit {
 			h.recordRejection(reqID, tenant.ID, key.ID, endpoint, model, reqStart, http.StatusPaymentRequired, "insufficient_quota", "API key quota limit exhausted", reqSummary)
-			domain.ErrInsufficientQuota("API key quota limit exhausted").WriteJSON(w)
+			errWriter(w, domain.ErrInsufficientQuota("API key quota limit exhausted"))
 			return nil, false
 		}
 	}
@@ -418,7 +459,7 @@ func (h *RelayHandler) admitRequest(
 		rlRes, err := h.rateLimiter.Acquire(r.Context(), reqID, tenant, key, estPromptTokens)
 		if err != nil {
 			h.recordRejection(reqID, tenant.ID, key.ID, endpoint, model, reqStart, http.StatusBadGateway, "rate_limit_error", err.Error(), reqSummary)
-			domain.ErrUpstreamFailure("rate limit check error", err).WriteJSON(w)
+			errWriter(w, domain.ErrUpstreamFailure("rate limit check error", err))
 			return nil, false
 		}
 		if !rlRes.Allowed {
@@ -427,7 +468,7 @@ func (h *RelayHandler) admitRequest(
 			}
 			msg := "rate limit exceeded: " + rlRes.RejectReason
 			h.recordRejection(reqID, tenant.ID, key.ID, endpoint, model, reqStart, http.StatusTooManyRequests, rlRes.RejectReason, msg, reqSummary)
-			domain.ErrRateLimited(rlRes.RejectReason, msg).WriteJSON(w)
+			errWriter(w, domain.ErrRateLimited(rlRes.RejectReason, msg))
 			return nil, false
 		}
 	}
@@ -457,11 +498,11 @@ func (h *RelayHandler) admitRequest(
 					}
 				}
 				h.recordRejection(reqID, tenant.ID, key.ID, endpoint, model, reqStart, gwErr.HTTPStatus, code, gwErr.Message, reqSummary)
-				gwErr.WriteJSON(w)
+				errWriter(w, gwErr)
 				return nil, false
 			}
 			h.recordRejection(reqID, tenant.ID, key.ID, endpoint, model, reqStart, http.StatusPaymentRequired, "insufficient_quota", err.Error(), reqSummary)
-			domain.ErrInsufficientQuota("quota reservation failed").WriteJSON(w)
+			errWriter(w, domain.ErrInsufficientQuota("quota reservation failed"))
 			return nil, false
 		}
 		reservedQuota = resv.ReservedQuota
@@ -519,6 +560,23 @@ func (h *RelayHandler) finishFailedRequest(
 	attempts []domain.AttemptTrace,
 	lastErr *domain.GatewayError,
 ) {
+	h.finishFailedRequestWithWriter(w, reqID, tenantID, keyID, endpoint, model, isStream, reservedQuota, retryCount, reqStart, reqSummary, attempts, lastErr, defaultGatewayErrorWriter)
+}
+
+func (h *RelayHandler) finishFailedRequestWithWriter(
+	w http.ResponseWriter,
+	reqID string,
+	tenantID, keyID uint64,
+	endpoint, model string,
+	isStream bool,
+	reservedQuota int64,
+	retryCount int,
+	reqStart time.Time,
+	reqSummary string,
+	attempts []domain.AttemptTrace,
+	lastErr *domain.GatewayError,
+	errWriter func(http.ResponseWriter, *domain.GatewayError),
+) {
 	if h.quotaMgr != nil {
 		_ = h.quotaMgr.Release(context.Background(), reqID, tenantID, keyID)
 	}
@@ -547,7 +605,10 @@ func (h *RelayHandler) finishFailedRequest(
 		Attempts:       attempts,
 		CreatedAt:      time.Now().UTC(),
 	})
-	lastErr.WriteJSON(w)
+	if errWriter == nil {
+		errWriter = defaultGatewayErrorWriter
+	}
+	errWriter(w, lastErr)
 }
 
 func (h *RelayHandler) handleNonStreamSuccess(
@@ -570,10 +631,15 @@ func (h *RelayHandler) handleNonStreamSuccess(
 	reqStart time.Time,
 	reqSummary string,
 	attempts []domain.AttemptTrace,
+	anthropicInbound bool,
+	errWriter func(http.ResponseWriter, *domain.GatewayError),
 ) {
 	defer h.balancer.ReleaseInflight(ch.ID)
 	defer resp.Body.Close()
 
+	if errWriter == nil {
+		errWriter = defaultGatewayErrorWriter
+	}
 	ttftMs := int(time.Since(attemptStart).Milliseconds())
 	parsed, err := adp.ParseNonStream(resp)
 	if err != nil {
@@ -614,8 +680,18 @@ func (h *RelayHandler) handleNonStreamSuccess(
 			Attempts:       attempts,
 			CreatedAt:      time.Now().UTC(),
 		})
-		domain.ErrUpstreamFailure("failed to parse upstream response", err).WriteJSON(w)
+		errWriter(w, domain.ErrUpstreamFailure("failed to parse upstream response", err))
 		return
+	}
+
+	var rawOut []byte
+	if anthropicInbound {
+		var fmtErr error
+		rawOut, fmtErr = adaptor.FormatAnthropicNonStreamResponse(parsed, req.Model)
+		if fmtErr != nil {
+			errWriter(w, domain.ErrUpstreamFailure("failed to encode anthropic response", fmtErr))
+			return
+		}
 	}
 
 	promptTokens := estPromptTokens
@@ -681,6 +757,10 @@ func (h *RelayHandler) handleNonStreamSuccess(
 	})
 
 	w.WriteHeader(http.StatusOK)
+	if anthropicInbound {
+		_, _ = w.Write(rawOut)
+		return
+	}
 	_ = json.NewEncoder(w).Encode(parsed)
 }
 
@@ -705,6 +785,7 @@ func (h *RelayHandler) handleStreamAttempt(
 	reqStart time.Time,
 	reqSummary string,
 	attempts []domain.AttemptTrace,
+	anthropicInbound bool,
 ) (bool, *domain.GatewayError, *domain.AttemptTrace) {
 	defer h.balancer.ReleaseInflight(ch.ID)
 	defer resp.Body.Close()
@@ -731,6 +812,7 @@ func (h *RelayHandler) handleStreamAttempt(
 		errorDetail       string
 		streamPreview     strings.Builder
 		sawToolName       string
+		anthWriter        *adaptor.AnthropicSSEWriter
 	)
 
 	for scanner.Scan() {
@@ -751,7 +833,11 @@ func (h *RelayHandler) handleStreamAttempt(
 			finishStatus = "upstream_error"
 			errorCode = "stream_parse_error"
 			errorDetail = domain.SanitizeTraceText(err.Error(), 480)
-			writeSSEErrorFrame(w, err.Error())
+			if anthropicInbound && anthWriter != nil {
+				anthWriter.WriteError("api_error", err.Error())
+			} else {
+				writeSSEErrorFrame(w, err.Error())
+			}
 			flusher.Flush()
 			break
 		}
@@ -799,8 +885,20 @@ func (h *RelayHandler) handleStreamAttempt(
 				setFluxGateTelemetryHeaders(w, ch, ttftMs, retryCount, reservedQuota)
 				w.WriteHeader(http.StatusOK)
 				firstChunkFlushed = true
+				if anthropicInbound {
+					inTok := estPromptTokens
+					if promptTokens > 0 {
+						inTok = promptTokens
+					}
+					anthWriter = adaptor.NewAnthropicSSEWriter(w, "msg_"+reqID, req.Model, inTok)
+					anthWriter.WriteMessageStart()
+				}
 			}
-			writeSSEChunk(w, ev.Chunk)
+			if anthropicInbound {
+				anthWriter.WriteChunk(ev.Chunk)
+			} else {
+				writeSSEChunk(w, ev.Chunk)
+			}
 			flusher.Flush()
 		}
 	}
@@ -843,7 +941,11 @@ func (h *RelayHandler) handleStreamAttempt(
 		finishStatus = "upstream_error"
 		errorCode = "upstream_stream_interrupted"
 		errorDetail = domain.SanitizeTraceText(scanErr.Error(), 480)
-		writeSSEErrorFrame(w, "upstream stream interrupted")
+		if anthropicInbound && anthWriter != nil {
+			anthWriter.WriteError("api_error", "upstream stream interrupted")
+		} else {
+			writeSSEErrorFrame(w, "upstream stream interrupted")
+		}
 		flusher.Flush()
 	}
 
@@ -920,6 +1022,11 @@ func (h *RelayHandler) handleStreamAttempt(
 	})
 
 	if finishStatus == "ok" {
+		if anthropicInbound {
+			anthWriter.Close(completionTokens)
+			flusher.Flush()
+			return true, nil, nil
+		}
 		if !sawUsageChunk && (req.StreamOptions == nil || req.StreamOptions.IncludeUsage) {
 			writeSSEChunk(w, &domain.ChatStreamChunk{
 				ID:      "chatcmpl-" + reqID,
