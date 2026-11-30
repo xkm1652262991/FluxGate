@@ -380,3 +380,17 @@ $$\text{Cost}(c) = \frac{\left(\text{EWMA\_TTFT}_c + 20 \times \text{EWMA\_TPOT}
 | **Stage 7A** | **集群级熔断协同 & 周期预算自动重置** | 1. 基于 Redis + Pub/Sub 的 `Open / Cooling 429 / HardTripped / Reset` 跨实例实时状态同步与冷启动水合；<br>2. 租户与 API Key 维度的 `daily` / `monthly` 周期预算及基于 Lua 惰性窗口翻篇（Lazy Rollover）的零点/月初自动清零。 |
 | **Stage 7B** | **全链路排障追踪 + Prometheus 指标 + 主动告警** | 1. 请求失败/慢调用排障轨迹快照与控制台 **`/logs`** 排障回放抽屉；<br>2. 原生 **`GET /metrics`** Prometheus 暴露；<br>3. 告警规则引擎 + 冷却防风暴 + 飞书/钉钉/企业微信/Webhook 通知中心 **`/alerts`**。 |
 | **Stage 7C** | **多方言原生入口 + 生图与语音多模态端点** | 1. **`POST /v1/messages`** Anthropic 原生入口（`x-api-key` 支持、Claude Code CLI 直连、双向 SSE 状态机反向互转）；<br>2. **`POST /v1/images/generations`**（文生图按张/分辨率定价）、**`POST /v1/audio/speech`**（TTS 按字符计费与二进制音频流透传）、**`POST /v1/audio/transcriptions`**（STT 有界 Multipart 音频解析）。 |
+
+---
+
+## 12. 阶段 8 演进：多云渠道管理（微软云 / 移动云 / 私有云）与模型治理中心
+
+为支持企业多云混合架构下的模型路由统一管控，阶段 8 落地以下升级（详见 [stage8-multicloud-models.md](file:///d:/antigravity-data/learn/FluxGate/docs/stage8-multicloud-models.md)）：
+
+1. **云厂商与协议解耦 + 原生 Azure OpenAI 适配器（[006_stage8_multicloud_models.sql](file:///d:/antigravity-data/learn/FluxGate/migrations/006_stage8_multicloud_models.sql)、[azure_openai.go](file:///d:/antigravity-data/learn/FluxGate/internal/adaptor/azure_openai.go)）**
+   - `channels` 增加 `vendor`（`azure` / `cmcc` / `private` / `openai` / `anthropic` / `deepseek` / `openai_compat`）、`region` 与 `api_version`。
+   - 新增 `azure_openai` Adaptor，支持 `/openai/deployments/{deployment}/chat/completions?api-version=...` 与 `api-key` 鉴权，并复用 `BuildUpstreamURL`/`ApplyUpstreamAuth` 覆盖全模态端点与末尾 `/v1` 去重。
+2. **控制面测活、模型同步与目录聚合（[control/multicloud.go](file:///d:/antigravity-data/learn/FluxGate/internal/control/multicloud.go)）**
+   - 新增 `GET /api/admin/models`（聚合 18+ 种子及自定义模型元数据、定价、多云渠道绑定与 P2C/EWMA/熔断实时状态）、`POST /api/admin/channels/{id}/test`（主动测活）与 `POST /api/admin/channels/{id}/fetch-models`（上游模型发现与热合并）。
+3. **控制台 `/models` 与多云 `/channels`（[models/page.tsx](file:///d:/antigravity-data/learn/FluxGate/web/src/app/models/page.tsx)、[channels/page.tsx](file:///d:/antigravity-data/learn/FluxGate/web/src/app/channels/page.tsx)）**
+   - 新增 **「模型管理」** 专属页面（能力标签、逻辑名 → 云厂商上游名映射高亮、一键绑定云渠道），`/channels` 增加微软云 Azure / 中国移动云 MaaS / 私有云 vLLM 一键模板、可视化 `model_mapping` 编辑器与实时测活/模型同步弹窗（完整适配亮色与暗黑双主题）。

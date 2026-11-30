@@ -37,6 +37,8 @@ type breakerSyncPayload struct {
 type ChannelRuntimeStat struct {
 	ChannelID           uint64  `json:"channel_id"`
 	Name                string  `json:"name"`
+	Vendor              string  `json:"vendor"`
+	Region              string  `json:"region,omitempty"`
 	ProviderType        string  `json:"provider_type"`
 	Priority            int     `json:"priority"`
 	Weight              int     `json:"weight"`
@@ -383,6 +385,8 @@ func (r *Router) RuntimeStats(ctx context.Context) ([]ChannelRuntimeStat, error)
 		stats = append(stats, ChannelRuntimeStat{
 			ChannelID:           ch.ID,
 			Name:                ch.Name,
+			Vendor:              ch.Vendor,
+			Region:              ch.Region,
 			ProviderType:        ch.ProviderType,
 			Priority:            ch.Priority,
 			Weight:              w,

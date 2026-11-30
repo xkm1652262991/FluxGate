@@ -4,13 +4,16 @@ import type {
   AlertRule,
   AudioTranscriptionResponse,
   Channel,
+  ChannelModelsDiscoverResult,
   ChannelRuntimeStat,
+  ChannelTestResult,
   ChatMessage,
   CreateAPIKeyResponse,
   EmbeddingResponse,
   HealthStatus,
   ImageGenerationResponse,
   MetricsOverview,
+  ModelCatalogResponse,
   ModelPricing,
   QuotaLedgerEntry,
   RerankResponse,
@@ -218,6 +221,9 @@ export async function listChannelRuntimeStats(): Promise<ChannelRuntimeStat[]> {
 
 export async function createChannel(payload: {
   name: string;
+  vendor?: string;
+  region?: string;
+  api_version?: string;
   provider_type: string;
   base_url: string;
   api_key: string;
@@ -237,6 +243,9 @@ export async function updateChannel(
   id: number,
   payload: {
     name?: string;
+    vendor?: string;
+    region?: string;
+    api_version?: string;
     provider_type?: string;
     base_url?: string;
     api_key?: string;
@@ -260,6 +269,20 @@ export async function deleteChannel(id: number): Promise<void> {
 
 export async function resetChannelBreaker(id: number): Promise<Channel> {
   return adminFetch<Channel>(`/api/admin/channels/${id}/reset-breaker`, { method: "POST" });
+}
+
+export async function testChannel(id: number, model?: string): Promise<ChannelTestResult> {
+  return adminFetch<ChannelTestResult>(`/api/admin/channels/${id}/test`, {
+    method: "POST",
+    body: JSON.stringify(model ? { model } : {}),
+  });
+}
+
+export async function fetchChannelModels(id: number, apply = false): Promise<ChannelModelsDiscoverResult> {
+  return adminFetch<ChannelModelsDiscoverResult>(`/api/admin/channels/${id}/fetch-models`, {
+    method: "POST",
+    body: JSON.stringify({ apply }),
+  });
 }
 
 export async function fetchMetricsOverview(hours = 24): Promise<MetricsOverview> {
@@ -345,6 +368,21 @@ export async function listLedgerEntries(tenantId?: number, limit = 50): Promise<
   return res.items || [];
 }
 
+export async function listModelsCatalog(filters?: {
+  q?: string;
+  model_type?: string;
+  vendor?: string;
+  bound?: string;
+}): Promise<ModelCatalogResponse> {
+  const params = new URLSearchParams();
+  if (filters?.q?.trim()) params.set("q", filters.q.trim());
+  if (filters?.model_type?.trim()) params.set("model_type", filters.model_type.trim());
+  if (filters?.vendor?.trim()) params.set("vendor", filters.vendor.trim());
+  if (filters?.bound?.trim()) params.set("bound", filters.bound.trim());
+  const qs = params.toString();
+  return adminFetch<ModelCatalogResponse>(`/api/admin/models${qs ? `?${qs}` : ""}`);
+}
+
 export async function listModelPricings(): Promise<ModelPricing[]> {
   const res = await adminFetch<{ items: ModelPricing[] }>("/api/admin/pricings");
   return res.items || [];
@@ -353,6 +391,11 @@ export async function listModelPricings(): Promise<ModelPricing[]> {
 export async function upsertModelPricing(payload: {
   model: string;
   model_type: string;
+  display_name?: string;
+  provider_owner?: string;
+  context_window?: number;
+  capabilities?: string[];
+  description?: string;
   input_micro_per_1k: number;
   output_micro_per_1k: number;
   cached_input_micro_1k: number;

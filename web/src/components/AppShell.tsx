@@ -10,6 +10,7 @@ import {
   Cpu,
   FileSearch,
   KeyRound,
+  Layers,
   LogOut,
   Network,
   TerminalSquare,
@@ -23,7 +24,8 @@ const NAV_ITEMS = [
   { href: "/dashboard", label: "可观测大盘", sub: "吞吐指标 · 延迟分布", icon: Activity },
   { href: "/logs", label: "调用日志与排障", sub: "全链路追踪 · 重试回放", icon: FileSearch },
   { href: "/alerts", label: "监控与告警中心", sub: "Prometheus · Webhook", icon: BellRing },
-  { href: "/channels", label: "上游渠道与熔断", sub: "EWMA · P2C · 模型定价", icon: Network },
+  { href: "/channels", label: "上游渠道与熔断", sub: "微软云 · 移动云 · 私有云", icon: Network },
+  { href: "/models", label: "模型管理", sub: "多云目录 · 映射与定价", icon: Layers },
   { href: "/tenants", label: "租户与配额账本", sub: "密钥 · 周期预算自动清零", icon: KeyRound },
   { href: "/playground", label: "流式演练场", sub: "多协议实时遥测", icon: TerminalSquare },
 ];

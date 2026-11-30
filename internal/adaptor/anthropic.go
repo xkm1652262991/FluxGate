@@ -219,16 +219,13 @@ func (a *AnthropicAdaptor) BuildRequest(ctx context.Context, ch *domain.Channel,
 		return nil, "", fmt.Errorf("marshal anthropic request: %w", err)
 	}
 
-	endpoint := strings.TrimRight(ch.BaseURL, "/") + "/v1/messages"
+	endpoint := BuildUpstreamURL(ch, actualModel, "/v1/messages")
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, "", fmt.Errorf("build anthropic http request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("anthropic-version", "2023-06-01")
-	if strings.TrimSpace(plainAPIKey) != "" {
-		httpReq.Header.Set("x-api-key", plainAPIKey)
-	}
+	ApplyUpstreamAuth(httpReq, ch, plainAPIKey)
 	return httpReq, actualModel, nil
 }
 

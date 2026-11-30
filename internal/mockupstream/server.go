@@ -91,6 +91,8 @@ func NewServer(profile ChaosProfile) *Server {
 	s.mux.HandleFunc("GET /admin/stats", s.handleStats)
 	s.mux.HandleFunc("GET /admin/chaos", s.handleGetChaos)
 	s.mux.HandleFunc("PUT /admin/chaos", s.handlePutChaos)
+	s.mux.HandleFunc("GET /v1/models", s.handleModels)
+	s.mux.HandleFunc("GET /openai/models", s.handleModels)
 	s.mux.HandleFunc("POST /v1/chat/completions", s.handleOpenAIChat)
 	s.mux.HandleFunc("POST /v1/messages", s.handleAnthropicMessages)
 	s.mux.HandleFunc("POST /v1/embeddings", s.handleEmbeddings)
@@ -98,6 +100,12 @@ func NewServer(profile ChaosProfile) *Server {
 	s.mux.HandleFunc("POST /v1/images/generations", s.handleImageGenerations)
 	s.mux.HandleFunc("POST /v1/audio/speech", s.handleAudioSpeech)
 	s.mux.HandleFunc("POST /v1/audio/transcriptions", s.handleAudioTranscriptions)
+	// Azure OpenAI deployment routes
+	s.mux.HandleFunc("POST /openai/deployments/{deployment}/chat/completions", s.handleOpenAIChat)
+	s.mux.HandleFunc("POST /openai/deployments/{deployment}/embeddings", s.handleEmbeddings)
+	s.mux.HandleFunc("POST /openai/deployments/{deployment}/images/generations", s.handleImageGenerations)
+	s.mux.HandleFunc("POST /openai/deployments/{deployment}/audio/speech", s.handleAudioSpeech)
+	s.mux.HandleFunc("POST /openai/deployments/{deployment}/audio/transcriptions", s.handleAudioTranscriptions)
 	return s
 }
 
@@ -238,6 +246,55 @@ func (s *Server) handlePutChaos(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.Profile())
 }
 
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	plan := s.buildRequestPlan(r, nil)
+	if s.maybeWriteInjectedError(w, plan, false) {
+		return
+	}
+	catalog := []struct {
+		ID    string `json:"id"`
+		Owner string `json:"owned_by"`
+	}{
+		{"gpt-4o", "openai"},
+		{"gpt-4o-mini", "openai"},
+		{"deepseek-chat", "deepseek"},
+		{"deepseek-reasoner", "deepseek"},
+		{"deepseek-v3", "deepseek"},
+		{"deepseek-r1", "deepseek"},
+		{"qwen-max", "qwen"},
+		{"qwen2.5-72b-instruct", "qwen"},
+		{"glm-4-plus", "zhipu"},
+		{"claude-3-5-sonnet", "anthropic"},
+		{"text-embedding-3-small", "openai"},
+		{"bge-m3", "baai"},
+		{"bge-reranker-v2-m3", "baai"},
+		{"dall-e-3", "openai"},
+		{"gpt-image-1", "openai"},
+		{"tts-1", "openai"},
+		{"tts-1-hd", "openai"},
+		{"whisper-1", "openai"},
+	}
+	now := time.Now().Unix()
+	data := make([]map[string]any, 0, len(catalog))
+	for _, m := range catalog {
+		item := map[string]any{
+			"id":       m.ID,
+			"object":   "model",
+			"created":  now,
+			"owned_by": m.Owner,
+		}
+		if strings.HasPrefix(r.URL.Path, "/openai/") {
+			item["model"] = m.ID
+			item["status"] = "succeeded"
+		}
+		data = append(data, item)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"object": "list",
+		"data":   data,
+	})
+}
+
 func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	s.totalRequests.Add(1)
 
@@ -247,7 +304,11 @@ func (s *Server) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Model == "" {
-		req.Model = "gpt-4o-mini"
+		if dep := strings.TrimSpace(r.PathValue("deployment")); dep != "" {
+			req.Model = dep
+		} else {
+			req.Model = "gpt-4o-mini"
+		}
 	}
 
 	plan := s.buildRequestPlan(r, req.MaxTokens)
@@ -1184,6 +1245,9 @@ func extractCredential(r *http.Request) string {
 		return strings.TrimSpace(auth[7:])
 	}
 	if key := strings.TrimSpace(r.Header.Get("x-api-key")); key != "" {
+		return key
+	}
+	if key := strings.TrimSpace(r.Header.Get("api-key")); key != "" {
 		return key
 	}
 	return auth

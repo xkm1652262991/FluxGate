@@ -63,7 +63,10 @@ export interface CreateAPIKeyResponse {
 export interface Channel {
   id: number;
   name: string;
-  provider_type: "openai" | "anthropic" | "mock" | string;
+  vendor?: string;
+  region?: string;
+  api_version?: string;
+  provider_type: "openai" | "azure_openai" | "anthropic" | "mock" | string;
   base_url: string;
   models: string[];
   model_mapping?: Record<string, string>;
@@ -79,6 +82,8 @@ export interface Channel {
 export interface ChannelRuntimeStat {
   channel_id: number;
   name: string;
+  vendor?: string;
+  region?: string;
   provider_type: string;
   priority: number;
   weight: number;
@@ -222,12 +227,77 @@ export interface ModelPricing {
   id: number;
   model: string;
   model_type: "chat" | "embedding" | "rerank" | "image" | "audio_tts" | "audio_stt" | string;
+  display_name?: string;
+  provider_owner?: string;
+  context_window?: number;
+  capabilities?: string[];
+  description?: string;
   input_micro_per_1k: number;
   output_micro_per_1k: number;
   cached_input_micro_1k: number;
   per_call_micro: number;
   status: number;
   updated_at: string;
+}
+
+export interface ChannelTestResult {
+  channel_id: number;
+  channel_name: string;
+  vendor: string;
+  provider_type: string;
+  success: boolean;
+  status_code: number;
+  latency_ms: number;
+  probe_target: string;
+  message: string;
+  tested_model?: string;
+  models_found?: string[];
+}
+
+export interface ChannelModelsDiscoverResult {
+  channel_id: number;
+  channel_name: string;
+  vendor: string;
+  provider_type: string;
+  base_url: string;
+  models: string[];
+  added_models?: string[];
+  applied: boolean;
+  message: string;
+}
+
+export interface ModelCatalogBinding {
+  channel_id: number;
+  channel_name: string;
+  vendor: string;
+  region?: string;
+  provider_type: string;
+  upstream_model: string;
+  mapped: boolean;
+  priority: number;
+  weight: number;
+  channel_status: number;
+  breaker_state: string;
+  ewma_ttft_ms: number;
+  tier_groups?: string[];
+}
+
+export interface ModelCatalogItem extends ModelPricing {
+  channel_count: number;
+  healthy_count: number;
+  unbound: boolean;
+  bindings: ModelCatalogBinding[];
+}
+
+export interface ModelCatalogResponse {
+  items: ModelCatalogItem[];
+  summary: {
+    total_models: number;
+    bound_models: number;
+    unbound_models: number;
+    healthy_models: number;
+    total_channels: number;
+  };
 }
 
 export interface ImageGenerationResponse {

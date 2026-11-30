@@ -26,11 +26,13 @@ type Registry struct {
 // NewRegistry creates a Registry pre-populated with OpenAI, Mock, and Anthropic adaptors.
 func NewRegistry() *Registry {
 	openai := NewOpenAIAdaptor("openai")
+	azure := NewAzureOpenAIAdaptor()
 	mock := NewOpenAIAdaptor("mock")
 	anthropic := NewAnthropicAdaptor()
 	return &Registry{
 		adaptors: map[string]domain.Adaptor{
 			openai.ProviderType():    openai,
+			azure.ProviderType():     azure,
 			mock.ProviderType():      mock,
 			anthropic.ProviderType(): anthropic,
 		},

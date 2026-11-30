@@ -49,7 +49,10 @@ CREATE TABLE IF NOT EXISTS api_keys (
 CREATE TABLE IF NOT EXISTS channels (
     id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     name            VARCHAR(64)     NOT NULL,
-    provider_type   VARCHAR(32)     NOT NULL COMMENT 'openai | anthropic | mock',
+    vendor          VARCHAR(32)     NOT NULL DEFAULT 'openai_compat' COMMENT '云厂商/部署形态: azure | cmcc | private | openai | anthropic | deepseek | openai_compat',
+    region          VARCHAR(64)     NOT NULL DEFAULT '' COMMENT '所属区域或私有集群标识',
+    api_version     VARCHAR(32)     NOT NULL DEFAULT '' COMMENT '上游协议版本(Azure OpenAI 必填如 2024-10-21)',
+    provider_type   VARCHAR(32)     NOT NULL COMMENT 'openai | azure_openai | anthropic | mock',
     base_url        VARCHAR(255)    NOT NULL,
     api_key_cipher  TEXT            NOT NULL COMMENT 'AES-256-GCM加密后的上游密钥',
     models          JSON            NOT NULL COMMENT '支持的模型数组',
@@ -124,11 +127,16 @@ CREATE TABLE IF NOT EXISTS usage_logs (
     KEY idx_channel_created (channel_id, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- 7. 动态模型计费目录表 (Stage 6A)
+-- 7. 动态模型计费与目录表 (Stage 6A + Stage 8)
 CREATE TABLE IF NOT EXISTS model_pricings (
     id                    BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     model                 VARCHAR(128)    NOT NULL COMMENT '模型标识(小写匹配)',
     model_type            VARCHAR(32)     NOT NULL DEFAULT 'chat' COMMENT 'chat | embedding | rerank | image | audio_tts | audio_stt',
+    display_name          VARCHAR(128)    NOT NULL DEFAULT '' COMMENT '控制台展示名称',
+    provider_owner        VARCHAR(64)     NOT NULL DEFAULT '' COMMENT '模型归属方',
+    context_window        INT             NOT NULL DEFAULT 0 COMMENT '上下文窗口大小(tokens)',
+    capabilities          VARCHAR(255)    NOT NULL DEFAULT '' COMMENT '能力标签(逗号分隔)',
+    description           VARCHAR(512)    NOT NULL DEFAULT '' COMMENT '模型说明与适用场景',
     input_micro_per_1k    BIGINT          NOT NULL DEFAULT 500 COMMENT '每1K输入Token/字符/秒消耗micro_quota',
     output_micro_per_1k   BIGINT          NOT NULL DEFAULT 1500 COMMENT '每1K输出Token消耗micro_quota',
     cached_input_micro_1k BIGINT          NOT NULL DEFAULT 250 COMMENT '命中Prompt Cache每1K输入Token消耗micro_quota',
@@ -139,19 +147,25 @@ CREATE TABLE IF NOT EXISTS model_pricings (
     KEY idx_model_type_status (model_type, status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-INSERT IGNORE INTO model_pricings (model, model_type, input_micro_per_1k, output_micro_per_1k, cached_input_micro_1k, per_call_micro, status) VALUES
-('gpt-4o',                 'chat',      1250,  5000, 625,   0,     1),
-('gpt-4o-mini',            'chat',      75,    300,  38,    0,     1),
-('deepseek-chat',          'chat',      135,   550,  35,    0,     1),
-('deepseek-reasoner',      'chat',      275,   1100, 70,    0,     1),
-('claude-3-5-sonnet',      'chat',      1500,  7500, 150,   0,     1),
-('text-embedding-3-small', 'embedding', 10,    0,    10,    0,     1),
-('bge-reranker-v2-m3',     'rerank',    25,    0,    25,    0,     1),
-('dall-e-3',               'image',     0,     0,    0,     20000, 1),
-('gpt-image-1',            'image',     0,     0,    0,     20000, 1),
-('tts-1',                  'audio_tts', 7500,  0,    7500,  0,     1),
-('tts-1-hd',               'audio_tts', 15000, 0,    15000, 0,     1),
-('whisper-1',              'audio_stt', 50000, 0,    50000, 0,     1);
+INSERT IGNORE INTO model_pricings (model, model_type, display_name, provider_owner, context_window, capabilities, description, input_micro_per_1k, output_micro_per_1k, cached_input_micro_1k, per_call_micro, status) VALUES
+('gpt-4o',                 'chat',      'GPT-4o',                 'OpenAI',    128000, 'chat,stream,vision,tools,json',     '通用多模态旗舰模型，适合复杂推理与跨模态理解（微软云 Azure / OpenAI 主力部署）', 1250,  5000, 625,   0,     1),
+('gpt-4o-mini',            'chat',      'GPT-4o Mini',            'OpenAI',    128000, 'chat,stream,vision,tools,json',     '高性价比轻量多模态模型，适合客服、摘要与高并发分类路由',                         75,    300,  38,    0,     1),
+('deepseek-chat',          'chat',      'DeepSeek Chat (V3)',     'DeepSeek',  128000, 'chat,stream,tools,json',            '中文与代码生成高性价比模型，支持移动云 MaaS 与私有化部署',                         135,   550,  35,    0,     1),
+('deepseek-reasoner',      'chat',      'DeepSeek Reasoner (R1)', 'DeepSeek',  128000, 'chat,stream,reasoning',             '强推理思维链模型，支持 <think> / reasoning_content 透明流式透传',                 275,   1100, 70,    0,     1),
+('claude-3-5-sonnet',      'chat',      'Claude 3.5 Sonnet',      'Anthropic', 200000, 'chat,stream,vision,tools',          '工程编码与长文本写作标杆，支持原生 /v1/messages 与 OpenAI 协议互转',              1500,  7500, 150,   0,     1),
+('text-embedding-3-small', 'embedding', 'Text Embedding 3 Small', 'OpenAI',    8191,   'embedding',                         '轻量向量化模型，支持 Azure / OpenAI / 私有网关统一向量检索',                       10,    0,    10,    0,     1),
+('bge-reranker-v2-m3',     'rerank',    'BGE Reranker v2 M3',     'BAAI',      8192,   'rerank',                            '多语种 RAG 精排模型，适合知识库文档二次打分重排',                                  25,    0,    25,    0,     1),
+('dall-e-3',               'image',     'DALL-E 3',               'OpenAI',    0,      'image_gen',                         '高质量文本生图模型，按次固定扣费并支持微软云 Azure 镜像部署',                      0,     0,    0,     20000, 1),
+('gpt-image-1',            'image',     'GPT Image 1',            'OpenAI',    0,      'image_gen',                         '新一代图像生成与指令编辑模型，按次计费',                                           0,     0,    0,     20000, 1),
+('tts-1',                  'audio_tts', 'TTS-1',                  'OpenAI',    0,      'audio_tts',                         '低延迟实时语音合成（MP3/WAV），按千字符近似输入量结算',                            7500,  0,    7500,  0,     1),
+('tts-1-hd',               'audio_tts', 'TTS-1 HD',               'OpenAI',    0,      'audio_tts',                         '高保真播报级语音合成模型',                                                         15000, 0,    15000, 0,     1),
+('whisper-1',              'audio_stt', 'Whisper-1',              'OpenAI',    0,      'audio_stt',                         '多语种高精度语音转文字识别模型',                                                   50000, 0,    50000, 0,     1),
+('qwen-max',               'chat',      '通义千问 Qwen-Max',      'Qwen',      128000, 'chat,stream,tools,json',            '中文旗舰商用大模型，移动云 / 政企专有云常用接入型号',                              1000,  3000, 500,   0,     1),
+('qwen2.5-72b-instruct',   'chat',      'Qwen2.5-72B Instruct',   'Qwen',      128000, 'chat,stream,tools,json',            '开源旗舰千问模型，常通过 vLLM/SGLang 部署于企业私有 GPU 集群',                   160,   480,  80,    0,     1),
+('deepseek-v3',            'chat',      'DeepSeek-V3 (标准别名)', 'DeepSeek',  128000, 'chat,stream,tools,json',            'DeepSeek-V3 标准化逻辑模型，可通过渠道 model_mapping 映射至云厂商内部 ID',        135,   550,  35,    0,     1),
+('deepseek-r1',            'chat',      'DeepSeek-R1 (标准别名)', 'DeepSeek',  128000, 'chat,stream,reasoning',             'DeepSeek-R1 标准化逻辑模型，适用于微软云/移动云/私有云统一调用',                    275,   1100, 70,    0,     1),
+('glm-4-plus',             'chat',      '智谱 GLM-4-Plus',        'Zhipu',     128000, 'chat,stream,tools,json',            '国内政务/运营商 MaaS 常见商用通用模型',                                            500,   500,  250,   0,     1),
+('bge-m3',                 'embedding', 'BGE-M3 多语种向量',      'BAAI',      8192,   'embedding',                         '私有化 RAG 默认开源多语种密集+稀疏检索向量模型',                                   12,    0,    12,    0,     1);
 
 -- 8. 主动告警规则与历史事件表 (Stage 7B)
 CREATE TABLE IF NOT EXISTS alert_rules (

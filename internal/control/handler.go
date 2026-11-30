@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xukunming/fluxgate/internal/adaptor"
 	"github.com/xukunming/fluxgate/internal/alert"
 	"github.com/xukunming/fluxgate/internal/balancer"
 	"github.com/xukunming/fluxgate/internal/cache"
@@ -36,6 +37,7 @@ type Handler struct {
 	cache       *cache.Manager
 	balancer    *balancer.Router
 	quotaMgr    *quota.Manager
+	httpClient  *http.Client
 	aesKey      []byte
 }
 
@@ -60,6 +62,7 @@ func NewHandler(
 		cache:       cacheMgr,
 		balancer:    bal,
 		quotaMgr:    quotaMgr,
+		httpClient:  &http.Client{Timeout: 15 * time.Second},
 		aesKey:      aesKey,
 	}
 }
@@ -95,12 +98,15 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/admin/channels/{id}", h.withAdminAuth(h.handleUpdateChannel))
 	mux.HandleFunc("DELETE /api/admin/channels/{id}", h.withAdminAuth(h.handleDeleteChannel))
 	mux.HandleFunc("POST /api/admin/channels/{id}/reset-breaker", h.withAdminAuth(h.handleResetChannelBreaker))
+	mux.HandleFunc("POST /api/admin/channels/{id}/test", h.withAdminAuth(h.handleTestChannel))
+	mux.HandleFunc("POST /api/admin/channels/{id}/fetch-models", h.withAdminAuth(h.handleFetchChannelModels))
 
 	mux.HandleFunc("GET /api/admin/logs", h.withAdminAuth(h.handleListLogs))
 	mux.HandleFunc("GET /api/admin/logs/{request_id}", h.withAdminAuth(h.handleGetLogDetail))
 	mux.HandleFunc("GET /api/admin/ledger", h.withAdminAuth(h.handleListLedger))
 	mux.HandleFunc("GET /api/admin/metrics/overview", h.withAdminAuth(h.handleMetricsOverview))
 
+	mux.HandleFunc("GET /api/admin/models", h.withAdminAuth(h.handleListModelsCatalog))
 	mux.HandleFunc("GET /api/admin/pricings", h.withAdminAuth(h.handleListPricings))
 	mux.HandleFunc("POST /api/admin/pricings", h.withAdminAuth(h.handleUpsertPricing))
 	mux.HandleFunc("DELETE /api/admin/pricings/{id}", h.withAdminAuth(h.handleDeletePricing))
@@ -585,6 +591,9 @@ func (h *Handler) handleListChannels(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name         string            `json:"name"`
+		Vendor       string            `json:"vendor"`
+		Region       string            `json:"region"`
+		APIVersion   string            `json:"api_version"`
 		ProviderType string            `json:"provider_type"`
 		BaseURL      string            `json:"base_url"`
 		APIKey       string            `json:"api_key"`
@@ -599,13 +608,23 @@ func (h *Handler) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
 		return
 	}
-	if strings.TrimSpace(body.Name) == "" || strings.TrimSpace(body.BaseURL) == "" || len(body.Models) == 0 {
+	models := cleanStringSlice(body.Models)
+	if strings.TrimSpace(body.Name) == "" || strings.TrimSpace(body.BaseURL) == "" || len(models) == 0 {
 		domain.ErrInvalidRequest("name, base_url, and models are required", nil).WriteJSON(w)
 		return
 	}
 	provider := strings.ToLower(strings.TrimSpace(body.ProviderType))
 	if provider == "" {
 		provider = "openai"
+	}
+	if !isValidProviderType(provider) {
+		domain.ErrInvalidRequest("invalid provider_type (must be openai, azure_openai, anthropic, or mock)", nil).WriteJSON(w)
+		return
+	}
+	vendor := domain.NormalizeVendor(body.Vendor, provider)
+	apiVersion := strings.TrimSpace(body.APIVersion)
+	if provider == "azure_openai" && apiVersion == "" {
+		apiVersion = adaptor.DefaultAzureAPIVersion
 	}
 	cipherKey, err := crypto.EncryptAESGCM(body.APIKey, h.aesKey)
 	if err != nil {
@@ -615,12 +634,15 @@ func (h *Handler) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 
 	ch := &domain.Channel{
 		Name:         strings.TrimSpace(body.Name),
+		Vendor:       vendor,
+		Region:       strings.TrimSpace(body.Region),
+		APIVersion:   apiVersion,
 		ProviderType: provider,
 		BaseURL:      strings.TrimSpace(body.BaseURL),
 		APIKeyCipher: cipherKey,
-		Models:       body.Models,
-		ModelMapping: body.ModelMapping,
-		TierGroups:   body.TierGroups,
+		Models:       models,
+		ModelMapping: cleanStringMap(body.ModelMapping),
+		TierGroups:   cleanStringSlice(body.TierGroups),
 		Priority:     body.Priority,
 		Weight:       body.Weight,
 		Status:       body.Status,
@@ -650,6 +672,9 @@ func (h *Handler) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 
 	var body struct {
 		Name         *string           `json:"name"`
+		Vendor       *string           `json:"vendor"`
+		Region       *string           `json:"region"`
+		APIVersion   *string           `json:"api_version"`
 		ProviderType *string           `json:"provider_type"`
 		BaseURL      *string           `json:"base_url"`
 		APIKey       *string           `json:"api_key"`
@@ -668,7 +693,26 @@ func (h *Handler) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		existing.Name = strings.TrimSpace(*body.Name)
 	}
 	if body.ProviderType != nil {
-		existing.ProviderType = strings.ToLower(strings.TrimSpace(*body.ProviderType))
+		provider := strings.ToLower(strings.TrimSpace(*body.ProviderType))
+		if !isValidProviderType(provider) {
+			domain.ErrInvalidRequest("invalid provider_type (must be openai, azure_openai, anthropic, or mock)", nil).WriteJSON(w)
+			return
+		}
+		existing.ProviderType = provider
+	}
+	if body.Vendor != nil {
+		existing.Vendor = domain.NormalizeVendor(*body.Vendor, existing.ProviderType)
+	} else {
+		existing.Vendor = domain.NormalizeVendor(existing.Vendor, existing.ProviderType)
+	}
+	if body.Region != nil {
+		existing.Region = strings.TrimSpace(*body.Region)
+	}
+	if body.APIVersion != nil {
+		existing.APIVersion = strings.TrimSpace(*body.APIVersion)
+	}
+	if existing.ProviderType == "azure_openai" && strings.TrimSpace(existing.APIVersion) == "" {
+		existing.APIVersion = adaptor.DefaultAzureAPIVersion
 	}
 	if body.BaseURL != nil {
 		existing.BaseURL = strings.TrimSpace(*body.BaseURL)
@@ -682,13 +726,18 @@ func (h *Handler) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		existing.APIKeyCipher = cipherKey
 	}
 	if body.Models != nil {
-		existing.Models = body.Models
+		cleaned := cleanStringSlice(body.Models)
+		if len(cleaned) == 0 {
+			domain.ErrInvalidRequest("models cannot be empty", nil).WriteJSON(w)
+			return
+		}
+		existing.Models = cleaned
 	}
 	if body.ModelMapping != nil {
-		existing.ModelMapping = body.ModelMapping
+		existing.ModelMapping = cleanStringMap(body.ModelMapping)
 	}
 	if body.TierGroups != nil {
-		existing.TierGroups = body.TierGroups
+		existing.TierGroups = cleanStringSlice(body.TierGroups)
 	}
 	if body.Priority != nil {
 		existing.Priority = *body.Priority
@@ -842,7 +891,7 @@ func (h *Handler) handleMetricsOverview(w http.ResponseWriter, r *http.Request) 
 
 func (h *Handler) handleListPricings(w http.ResponseWriter, r *http.Request) {
 	if h.pricingRepo == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"items": domain.DefaultModelPricings()})
+		writeJSON(w, http.StatusOK, map[string]any{"items": domain.Stage8SeedPricings()})
 		return
 	}
 	items, err := h.pricingRepo.List(r.Context())
@@ -859,13 +908,18 @@ func (h *Handler) handleUpsertPricing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Model              string `json:"model"`
-		ModelType          string `json:"model_type"`
-		InputMicroPer1K    int64  `json:"input_micro_per_1k"`
-		OutputMicroPer1K   int64  `json:"output_micro_per_1k"`
-		CachedInputMicro1K int64  `json:"cached_input_micro_1k"`
-		PerCallMicro       int64  `json:"per_call_micro"`
-		Status             int8   `json:"status"`
+		Model              string   `json:"model"`
+		ModelType          string   `json:"model_type"`
+		DisplayName        string   `json:"display_name"`
+		ProviderOwner      string   `json:"provider_owner"`
+		ContextWindow      int      `json:"context_window"`
+		Capabilities       []string `json:"capabilities"`
+		Description        string   `json:"description"`
+		InputMicroPer1K    int64    `json:"input_micro_per_1k"`
+		OutputMicroPer1K   int64    `json:"output_micro_per_1k"`
+		CachedInputMicro1K int64    `json:"cached_input_micro_1k"`
+		PerCallMicro       int64    `json:"per_call_micro"`
+		Status             int8     `json:"status"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
@@ -878,6 +932,11 @@ func (h *Handler) handleUpsertPricing(w http.ResponseWriter, r *http.Request) {
 	p := &domain.ModelPricing{
 		Model:              strings.TrimSpace(body.Model),
 		ModelType:          strings.TrimSpace(body.ModelType),
+		DisplayName:        strings.TrimSpace(body.DisplayName),
+		ProviderOwner:      strings.TrimSpace(body.ProviderOwner),
+		ContextWindow:      body.ContextWindow,
+		Capabilities:       cleanStringSlice(body.Capabilities),
+		Description:        strings.TrimSpace(body.Description),
 		InputMicroPer1K:    body.InputMicroPer1K,
 		OutputMicroPer1K:   body.OutputMicroPer1K,
 		CachedInputMicro1K: body.CachedInputMicro1K,

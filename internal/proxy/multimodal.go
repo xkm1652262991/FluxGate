@@ -89,7 +89,7 @@ func (h *RelayHandler) executeMultimodalFailover(
 			continue
 		}
 
-		targetURL := strings.TrimRight(ch.BaseURL, "/") + spec.endpoint
+		targetURL := adaptor.BuildUpstreamURL(ch, actualModel, spec.endpoint)
 		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(outboundBody))
 		if err != nil {
 			attempts = append(attempts, domain.AttemptTrace{
@@ -101,9 +101,7 @@ func (h *RelayHandler) executeMultimodalFailover(
 			continue
 		}
 		upReq.Header.Set("Content-Type", spec.contentType(actualModel))
-		if strings.TrimSpace(plainKey) != "" {
-			upReq.Header.Set("Authorization", "Bearer "+plainKey)
-		}
+		adaptor.ApplyUpstreamAuth(upReq, ch, plainKey)
 		copyMockHeaders(r, upReq)
 
 		attemptStart := time.Now()

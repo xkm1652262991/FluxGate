@@ -66,8 +66,11 @@ func NewStore() *Store {
 		seenLedgerKeys:   make(map[string]struct{}),
 	}
 
-	for _, mp := range domain.DefaultModelPricings() {
+	for _, mp := range domain.Stage8SeedPricings() {
 		cp := mp
+		if mp.Capabilities != nil {
+			cp.Capabilities = slices.Clone(mp.Capabilities)
+		}
 		cp.ID = s.nextPricingID
 		s.nextPricingID++
 		s.pricings[strings.ToLower(cp.Model)] = &cp
@@ -580,6 +583,7 @@ func (v channelRepoView) Create(_ context.Context, ch *domain.Channel) error {
 	cp := cloneChannel(ch)
 	cp.ID = v.s.nextChannelID
 	v.s.nextChannelID++
+	cp.Vendor = domain.NormalizeVendor(cp.Vendor, cp.ProviderType)
 	if cp.Status == 0 {
 		cp.Status = domain.ChannelStatusEnabled
 	}
@@ -610,6 +614,13 @@ func (v channelRepoView) Update(_ context.Context, ch *domain.Channel) error {
 	if ch.ProviderType != "" {
 		cur.ProviderType = ch.ProviderType
 	}
+	if ch.Vendor != "" {
+		cur.Vendor = domain.NormalizeVendor(ch.Vendor, cur.ProviderType)
+	} else {
+		cur.Vendor = domain.NormalizeVendor(cur.Vendor, cur.ProviderType)
+	}
+	cur.Region = ch.Region
+	cur.APIVersion = ch.APIVersion
 	if ch.BaseURL != "" {
 		cur.BaseURL = ch.BaseURL
 	}
@@ -938,24 +949,53 @@ func (v pricingRepoView) Upsert(_ context.Context, p *domain.ModelPricing) error
 	}
 	if cur, exists := v.s.pricings[key]; exists {
 		cur.ModelType = modelType
+		if strings.TrimSpace(p.DisplayName) != "" {
+			cur.DisplayName = strings.TrimSpace(p.DisplayName)
+		}
+		if strings.TrimSpace(p.ProviderOwner) != "" {
+			cur.ProviderOwner = strings.TrimSpace(p.ProviderOwner)
+		}
+		if p.ContextWindow > 0 {
+			cur.ContextWindow = p.ContextWindow
+		}
+		if len(p.Capabilities) > 0 {
+			cur.Capabilities = slices.Clone(p.Capabilities)
+		}
+		if strings.TrimSpace(p.Description) != "" {
+			cur.Description = strings.TrimSpace(p.Description)
+		}
 		cur.InputMicroPer1K = p.InputMicroPer1K
 		cur.OutputMicroPer1K = p.OutputMicroPer1K
 		cur.CachedInputMicro1K = p.CachedInputMicro1K
 		cur.PerCallMicro = p.PerCallMicro
 		cur.Status = status
 		cur.UpdatedAt = now
+		domain.ApplyCatalogMetadataDefaults(cur)
 		*p = *cur
+		if cur.Capabilities != nil {
+			p.Capabilities = slices.Clone(cur.Capabilities)
+		}
 		return nil
 	}
 	cp := *p
+	if p.Capabilities != nil {
+		cp.Capabilities = slices.Clone(p.Capabilities)
+	}
 	cp.ID = v.s.nextPricingID
 	v.s.nextPricingID++
-	cp.Model = strings.TrimSpace(p.Model)
+	cp.Model = key
 	cp.ModelType = modelType
+	cp.DisplayName = strings.TrimSpace(p.DisplayName)
+	cp.ProviderOwner = strings.TrimSpace(p.ProviderOwner)
+	cp.Description = strings.TrimSpace(p.Description)
 	cp.Status = status
 	cp.UpdatedAt = now
+	domain.ApplyCatalogMetadataDefaults(&cp)
 	v.s.pricings[key] = &cp
 	*p = cp
+	if cp.Capabilities != nil {
+		p.Capabilities = slices.Clone(cp.Capabilities)
+	}
 	return nil
 }
 

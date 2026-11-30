@@ -137,7 +137,7 @@ func (h *RelayHandler) relayJSONEndpoint(
 			}
 		}
 
-		targetURL := strings.TrimRight(ch.BaseURL, "/") + endpointSuffix
+		targetURL := adaptor.BuildUpstreamURL(ch, actualModel, endpointSuffix)
 		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(outboundBody))
 		if err != nil {
 			attempts = append(attempts, domain.AttemptTrace{
@@ -148,9 +148,7 @@ func (h *RelayHandler) relayJSONEndpoint(
 			continue
 		}
 		upReq.Header.Set("Content-Type", "application/json")
-		if strings.TrimSpace(plainKey) != "" {
-			upReq.Header.Set("Authorization", "Bearer "+plainKey)
-		}
+		adaptor.ApplyUpstreamAuth(upReq, ch, plainKey)
 		copyMockHeaders(r, upReq)
 
 		attemptStart := time.Now()

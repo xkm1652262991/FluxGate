@@ -160,7 +160,10 @@ func (k *APIKey) IsUnlimited() bool {
 type Channel struct {
 	ID           uint64            `json:"id"`
 	Name         string            `json:"name"`
-	ProviderType string            `json:"provider_type"` // openai | anthropic | mock
+	Vendor       string            `json:"vendor"`                // azure | cmcc | private | openai | anthropic | deepseek | openai_compat
+	Region       string            `json:"region,omitempty"`      // e.g. eastasia / 呼和浩特池 / 深圳A100
+	APIVersion   string            `json:"api_version,omitempty"` // Azure OpenAI api-version e.g. 2024-10-21
+	ProviderType string            `json:"provider_type"`         // openai | azure_openai | anthropic | mock
 	BaseURL      string            `json:"base_url"`
 	APIKeyCipher string            `json:"-"`
 	Models       []string          `json:"models"`
@@ -598,6 +601,11 @@ type ModelPricing struct {
 	ID                 uint64    `json:"id"`
 	Model              string    `json:"model"`
 	ModelType          string    `json:"model_type"` // chat | embedding | rerank | image | audio_tts | audio_stt
+	DisplayName        string    `json:"display_name,omitempty"`
+	ProviderOwner      string    `json:"provider_owner,omitempty"`
+	ContextWindow      int       `json:"context_window,omitempty"`
+	Capabilities       []string  `json:"capabilities,omitempty"`
+	Description        string    `json:"description,omitempty"`
 	InputMicroPer1K    int64     `json:"input_micro_per_1k"`
 	OutputMicroPer1K   int64     `json:"output_micro_per_1k"`
 	CachedInputMicro1K int64     `json:"cached_input_micro_1k"`

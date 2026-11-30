@@ -420,13 +420,13 @@ func (v apiKeyRepoView) Delete(ctx context.Context, id uint64) error {
 
 // --- ChannelRepo ---
 
-const channelCols = `id, name, provider_type, base_url, api_key_cipher, models, model_mapping, tier_groups, priority, weight, status, trip_reason, created_at, updated_at`
+const channelCols = `id, name, vendor, region, api_version, provider_type, base_url, api_key_cipher, models, model_mapping, tier_groups, priority, weight, status, trip_reason, created_at, updated_at`
 
 func scanChannel(row interface{ Scan(...any) error }) (*domain.Channel, error) {
 	var ch domain.Channel
 	var modelsRaw, mappingRaw, groupsRaw sql.NullString
 	err := row.Scan(
-		&ch.ID, &ch.Name, &ch.ProviderType, &ch.BaseURL, &ch.APIKeyCipher,
+		&ch.ID, &ch.Name, &ch.Vendor, &ch.Region, &ch.APIVersion, &ch.ProviderType, &ch.BaseURL, &ch.APIKeyCipher,
 		&modelsRaw, &mappingRaw, &groupsRaw,
 		&ch.Priority, &ch.Weight, &ch.Status, &ch.TripReason,
 		&ch.CreatedAt, &ch.UpdatedAt,
@@ -434,6 +434,7 @@ func scanChannel(row interface{ Scan(...any) error }) (*domain.Channel, error) {
 	if err != nil {
 		return nil, err
 	}
+	ch.Vendor = domain.NormalizeVendor(ch.Vendor, ch.ProviderType)
 	if modelsRaw.Valid && modelsRaw.String != "" {
 		_ = json.Unmarshal([]byte(modelsRaw.String), &ch.Models)
 	}
@@ -520,6 +521,7 @@ func syncChannelAbilitiesTx(ctx context.Context, tx *sql.Tx, ch *domain.Channel)
 }
 
 func (v channelRepoView) Create(ctx context.Context, ch *domain.Channel) error {
+	ch.Vendor = domain.NormalizeVendor(ch.Vendor, ch.ProviderType)
 	if ch.Status == 0 {
 		ch.Status = domain.ChannelStatusEnabled
 	}
@@ -554,9 +556,9 @@ func (v channelRepoView) Create(ctx context.Context, ch *domain.Channel) error {
 	defer func() { _ = tx.Rollback() }()
 
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO channels (name, provider_type, base_url, api_key_cipher, models, model_mapping, tier_groups, priority, weight, status, trip_reason)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		ch.Name, ch.ProviderType, ch.BaseURL, ch.APIKeyCipher, string(modelsB), mappingJSON,
+		`INSERT INTO channels (name, vendor, region, api_version, provider_type, base_url, api_key_cipher, models, model_mapping, tier_groups, priority, weight, status, trip_reason)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ch.Name, ch.Vendor, ch.Region, ch.APIVersion, ch.ProviderType, ch.BaseURL, ch.APIKeyCipher, string(modelsB), mappingJSON,
 		string(groupsB), ch.Priority, ch.Weight, ch.Status, ch.TripReason,
 	)
 	if err != nil {
@@ -581,6 +583,7 @@ func (v channelRepoView) Create(ctx context.Context, ch *domain.Channel) error {
 }
 
 func (v channelRepoView) Update(ctx context.Context, ch *domain.Channel) error {
+	ch.Vendor = domain.NormalizeVendor(ch.Vendor, ch.ProviderType)
 	modelsB, err := json.Marshal(ch.Models)
 	if err != nil {
 		return err
@@ -605,8 +608,8 @@ func (v channelRepoView) Update(ctx context.Context, ch *domain.Channel) error {
 	defer func() { _ = tx.Rollback() }()
 
 	res, err := tx.ExecContext(ctx,
-		`UPDATE channels SET name = ?, provider_type = ?, base_url = ?, api_key_cipher = ?, models = ?, model_mapping = ?, tier_groups = ?, priority = ?, weight = ?, status = ?, trip_reason = ? WHERE id = ?`,
-		ch.Name, ch.ProviderType, ch.BaseURL, ch.APIKeyCipher, string(modelsB), mappingJSON,
+		`UPDATE channels SET name = ?, vendor = ?, region = ?, api_version = ?, provider_type = ?, base_url = ?, api_key_cipher = ?, models = ?, model_mapping = ?, tier_groups = ?, priority = ?, weight = ?, status = ?, trip_reason = ? WHERE id = ?`,
+		ch.Name, ch.Vendor, ch.Region, ch.APIVersion, ch.ProviderType, ch.BaseURL, ch.APIKeyCipher, string(modelsB), mappingJSON,
 		string(groupsB), ch.Priority, ch.Weight, ch.Status, ch.TripReason, ch.ID,
 	)
 	if err != nil {
@@ -1118,17 +1121,21 @@ func (v ledgerRepoView) AggregateOverview(ctx context.Context, since time.Time) 
 
 // --- ModelPricingRepo ---
 
-const pricingCols = `id, model, model_type, input_micro_per_1k, output_micro_per_1k, cached_input_micro_1k, per_call_micro, status, updated_at`
+const pricingCols = `id, model, model_type, display_name, provider_owner, context_window, capabilities, description, input_micro_per_1k, output_micro_per_1k, cached_input_micro_1k, per_call_micro, status, updated_at`
 
 func scanModelPricing(row interface{ Scan(...any) error }) (*domain.ModelPricing, error) {
 	var p domain.ModelPricing
+	var capsRaw string
 	err := row.Scan(
-		&p.ID, &p.Model, &p.ModelType, &p.InputMicroPer1K,
-		&p.OutputMicroPer1K, &p.CachedInputMicro1K, &p.PerCallMicro, &p.Status, &p.UpdatedAt,
+		&p.ID, &p.Model, &p.ModelType,
+		&p.DisplayName, &p.ProviderOwner, &p.ContextWindow, &capsRaw, &p.Description,
+		&p.InputMicroPer1K, &p.OutputMicroPer1K, &p.CachedInputMicro1K, &p.PerCallMicro, &p.Status, &p.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
 	}
+	p.Capabilities = domain.SplitCapabilities(capsRaw)
+	domain.ApplyCatalogMetadataDefaults(&p)
 	return &p, nil
 }
 
@@ -1171,18 +1178,32 @@ func (v pricingRepoView) Upsert(ctx context.Context, p *domain.ModelPricing) err
 	if status == 0 {
 		status = 1
 	}
+	capsStr := domain.JoinCapabilities(p.Capabilities)
 
 	const q = `
-		INSERT INTO model_pricings (model, model_type, input_micro_per_1k, output_micro_per_1k, cached_input_micro_1k, per_call_micro, status)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO model_pricings (
+			model, model_type, display_name, provider_owner, context_window, capabilities, description,
+			input_micro_per_1k, output_micro_per_1k, cached_input_micro_1k, per_call_micro, status
+		)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
 			model_type = VALUES(model_type),
+			display_name = IF(VALUES(display_name) = '', display_name, VALUES(display_name)),
+			provider_owner = IF(VALUES(provider_owner) = '', provider_owner, VALUES(provider_owner)),
+			context_window = IF(VALUES(context_window) <= 0, context_window, VALUES(context_window)),
+			capabilities = IF(VALUES(capabilities) = '', capabilities, VALUES(capabilities)),
+			description = IF(VALUES(description) = '', description, VALUES(description)),
 			input_micro_per_1k = VALUES(input_micro_per_1k),
 			output_micro_per_1k = VALUES(output_micro_per_1k),
 			cached_input_micro_1k = VALUES(cached_input_micro_1k),
 			per_call_micro = VALUES(per_call_micro),
 			status = VALUES(status)`
-	if _, err := v.s.db.ExecContext(ctx, q, modelKey, modelType, p.InputMicroPer1K, p.OutputMicroPer1K, p.CachedInputMicro1K, p.PerCallMicro, status); err != nil {
+	if _, err := v.s.db.ExecContext(
+		ctx, q,
+		modelKey, modelType, strings.TrimSpace(p.DisplayName), strings.TrimSpace(p.ProviderOwner),
+		p.ContextWindow, capsStr, strings.TrimSpace(p.Description),
+		p.InputMicroPer1K, p.OutputMicroPer1K, p.CachedInputMicro1K, p.PerCallMicro, status,
+	); err != nil {
 		return err
 	}
 	saved, err := v.GetByModel(ctx, modelKey)

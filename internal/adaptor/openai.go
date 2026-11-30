@@ -44,15 +44,13 @@ func (a *OpenAIAdaptor) BuildRequest(ctx context.Context, ch *domain.Channel, pl
 		return nil, "", fmt.Errorf("marshal openai request: %w", err)
 	}
 
-	endpoint := strings.TrimRight(ch.BaseURL, "/") + "/v1/chat/completions"
+	endpoint := BuildUpstreamURL(ch, actualModel, "/v1/chat/completions")
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, "", fmt.Errorf("build openai http request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if strings.TrimSpace(plainAPIKey) != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+plainAPIKey)
-	}
+	ApplyUpstreamAuth(httpReq, ch, plainAPIKey)
 	return httpReq, actualModel, nil
 }
 
