@@ -97,6 +97,15 @@ type ChannelRepo interface {
 	ResetBreaker(ctx context.Context, channelID uint64) error
 }
 
+// CredentialRepo manages reusable centralized external cloud provider credentials.
+type CredentialRepo interface {
+	GetByID(ctx context.Context, id uint64) (*ProviderCredential, error)
+	List(ctx context.Context) ([]ProviderCredential, error)
+	Create(ctx context.Context, c *ProviderCredential) error
+	Update(ctx context.Context, c *ProviderCredential) error
+	Delete(ctx context.Context, id uint64) error
+}
+
 // LedgerRepo persists immutable ledger entries and observable usage audit logs.
 type LedgerRepo interface {
 	BatchPersistUsage(ctx context.Context, events []UsageSettledEvent) error

@@ -45,9 +45,10 @@ type App struct {
 	Redis     *redis.Client
 	DB        *sql.DB
 
-	TenantRepo  domain.TenantRepo
-	APIKeyRepo  domain.APIKeyRepo
-	ChannelRepo domain.ChannelRepo
+	TenantRepo     domain.TenantRepo
+	APIKeyRepo     domain.APIKeyRepo
+	CredentialRepo domain.CredentialRepo
+	ChannelRepo    domain.ChannelRepo
 	LedgerRepo  domain.LedgerRepo
 	PricingRepo domain.ModelPricingRepo
 	AlertRepo   domain.AlertRepo
@@ -94,6 +95,7 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 		mem := memory.NewStore()
 		app.TenantRepo = mem.TenantRepo()
 		app.APIKeyRepo = mem.APIKeyRepo()
+		app.CredentialRepo = mem.CredentialRepo()
 		app.ChannelRepo = mem.ChannelRepo()
 		app.LedgerRepo = mem.LedgerRepo()
 		app.PricingRepo = mem.PricingRepo()
@@ -141,6 +143,7 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 		st := mysql.NewStore(db)
 		app.TenantRepo = st.TenantRepo()
 		app.APIKeyRepo = st.APIKeyRepo()
+		app.CredentialRepo = st.CredentialRepo()
 		app.ChannelRepo = st.ChannelRepo()
 		app.LedgerRepo = st.LedgerRepo()
 		app.PricingRepo = st.PricingRepo()
@@ -241,6 +244,7 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 	)
 	app.Control.SetPricingRepo(app.PricingRepo)
 	app.Control.SetAlertSubsystem(app.AlertRepo, app.AlertEngine)
+	app.Control.SetCredentialRepo(app.CredentialRepo)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", app.handleHealthz)

@@ -160,15 +160,18 @@ func (k *APIKey) IsUnlimited() bool {
 
 // Channel represents an upstream LLM provider credential and routing endpoint.
 type Channel struct {
-	ID           uint64            `json:"id"`
-	Name         string            `json:"name"`
-	Vendor       string            `json:"vendor"`                // azure | cmcc | private | openai | anthropic | deepseek | openai_compat
-	Region       string            `json:"region,omitempty"`      // e.g. eastasia / 呼和浩特池 / 深圳A100
-	APIVersion   string            `json:"api_version,omitempty"` // Azure OpenAI api-version e.g. 2024-10-21
-	ProviderType string            `json:"provider_type"`         // openai | azure_openai | anthropic | mock
-	BaseURL      string            `json:"base_url"`
-	APIKeyCipher string            `json:"-"`
-	Models       []string          `json:"models"`
+	ID             uint64            `json:"id"`
+	Name           string            `json:"name"`
+	CredentialID   uint64            `json:"credential_id,omitempty"`
+	CredentialName string            `json:"credential_name,omitempty"`
+	Vendor         string            `json:"vendor"`                // azure | cmcc | private | openai | anthropic | deepseek | openai_compat
+	Region         string            `json:"region,omitempty"`      // e.g. eastasia / 呼和浩特池 / 深圳A100
+	APIVersion     string            `json:"api_version,omitempty"` // Azure OpenAI api-version e.g. 2024-10-21
+	ProviderType   string            `json:"provider_type"`         // openai | azure_openai | anthropic | mock
+	BaseURL        string            `json:"base_url"`
+	APIKeyCipher   string            `json:"-"`
+	ExtraHeaders   map[string]string `json:"extra_headers,omitempty"`
+	Models         []string          `json:"models"`
 	ModelMapping map[string]string `json:"model_mapping,omitempty"`
 	TierGroups   []string          `json:"tier_groups"`
 	Priority     int               `json:"priority"`

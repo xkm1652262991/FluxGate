@@ -6,6 +6,9 @@ import {
   ArrowRight,
   Cpu,
   ExternalLink,
+  Eye,
+  EyeOff,
+  KeySquare,
   Layers,
   Link2,
   Pencil,
@@ -20,16 +23,20 @@ import { AppShell } from "@/components/AppShell";
 import {
   deleteModelPricing,
   listChannels,
+  listCredentials,
   listModelsCatalog,
+  registerModel,
   updateChannel,
-  upsertModelPricing,
 } from "@/lib/api";
 import { formatMicroQuota } from "@/lib/format";
-import type { Channel, ModelCatalogItem } from "@/lib/types";
-import { getVendorMeta, MODEL_TYPE_LABELS } from "@/lib/vendors";
+import type { Channel, ModelCatalogItem, ProviderCredential } from "@/lib/types";
+import { getVendorMeta, LOCAL_MOCK_URL, MODEL_TYPE_LABELS, VENDOR_META, VENDOR_PRESETS, type VendorKey } from "@/lib/vendors";
+
+type RegisterBindingMode = "credential" | "new_credential" | "existing_channel" | "none";
 
 interface ModelEditorState {
   open: boolean;
+  isEdit: boolean;
   model: string;
   model_type: string;
   display_name: string;
@@ -41,10 +48,26 @@ interface ModelEditorState {
   output_micro_per_1k: number;
   cached_input_micro_1k: number;
   per_call_micro: number;
+  binding_mode: RegisterBindingMode;
+  credential_id: number;
+  channel_id: number;
+  channel_name: string;
+  upstream_model: string;
+  tier_groups_text: string;
+  priority: number;
+  weight: number;
+  credential_name: string;
+  vendor: string;
+  provider_type: string;
+  region: string;
+  api_version: string;
+  base_url: string;
+  api_key: string;
 }
 
 const EMPTY_EDITOR: ModelEditorState = {
   open: false,
+  isEdit: false,
   model: "",
   model_type: "chat",
   display_name: "",
@@ -56,6 +79,21 @@ const EMPTY_EDITOR: ModelEditorState = {
   output_micro_per_1k: 1500,
   cached_input_micro_1k: 250,
   per_call_micro: 0,
+  binding_mode: "credential",
+  credential_id: 0,
+  channel_id: 0,
+  channel_name: "",
+  upstream_model: "",
+  tier_groups_text: "default, vip, enterprise",
+  priority: 20,
+  weight: 100,
+  credential_name: "",
+  vendor: "azure",
+  provider_type: "azure_openai",
+  region: "eastasia",
+  api_version: "2024-10-21",
+  base_url: LOCAL_MOCK_URL,
+  api_key: "",
 };
 
 interface BindModalState {
@@ -97,6 +135,8 @@ export default function ModelsPage() {
     total_channels: 0,
   });
   const [channels, setChannels] = useState<Channel[]>([]);
+  const [credentials, setCredentials] = useState<ProviderCredential[]>([]);
+  const [showNewCredKey, setShowNewCredKey] = useState(false);
   const [searchQ, setSearchQ] = useState("");
   const [modelType, setModelType] = useState("");
   const [vendor, setVendor] = useState("");
@@ -112,7 +152,7 @@ export default function ModelsPage() {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [cat, chs] = await Promise.all([
+      const [cat, chs, creds] = await Promise.all([
         listModelsCatalog({
           q: searchQ,
           model_type: modelType,
@@ -120,6 +160,7 @@ export default function ModelsPage() {
           bound: boundFilter,
         }),
         listChannels(),
+        listCredentials(),
       ]);
       setItems(cat.items || []);
       setSummary(
@@ -132,6 +173,7 @@ export default function ModelsPage() {
         },
       );
       setChannels(chs);
+      setCredentials(creds);
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载模型目录失败");
@@ -144,9 +186,24 @@ export default function ModelsPage() {
     void loadAll();
   }, [loadAll]);
 
-  const openEditorForItem = (it: ModelCatalogItem) => {
+  const openNewModelModal = () => {
+    setShowNewCredKey(false);
     setEditor({
+      ...EMPTY_EDITOR,
       open: true,
+      isEdit: false,
+      binding_mode: credentials.length > 0 ? "credential" : "new_credential",
+      credential_id: credentials[0]?.id || 0,
+      channel_id: channels[0]?.id || 0,
+    });
+  };
+
+  const openEditorForItem = (it: ModelCatalogItem) => {
+    setShowNewCredKey(false);
+    setEditor({
+      ...EMPTY_EDITOR,
+      open: true,
+      isEdit: true,
       model: it.model,
       model_type: it.model_type || "chat",
       display_name: it.display_name || it.model,
@@ -158,6 +215,9 @@ export default function ModelsPage() {
       output_micro_per_1k: it.output_micro_per_1k,
       cached_input_micro_1k: it.cached_input_micro_1k,
       per_call_micro: it.per_call_micro,
+      binding_mode: "none",
+      credential_id: credentials[0]?.id || 0,
+      channel_id: channels[0]?.id || 0,
     });
   };
 
@@ -189,6 +249,21 @@ export default function ModelsPage() {
     setEditor({ ...editor, capabilitiesText: next.join(", ") });
   };
 
+  const applyNewCredPreset = (presetKey: VendorKey) => {
+    const preset = VENDOR_PRESETS.find((p) => p.id === presetKey);
+    if (!preset) return;
+    setEditor((prev) => ({
+      ...prev,
+      credential_name: prev.credential_name || `${preset.nameTemplate}凭证`,
+      vendor: preset.vendor,
+      provider_type: preset.provider_type,
+      region: preset.region,
+      api_version: preset.api_version,
+      base_url: preset.base_url,
+      priority: preset.priority,
+    }));
+  };
+
   const handleSaveModel = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -198,7 +273,12 @@ export default function ModelsPage() {
         .split(",")
         .map((s) => s.trim().toLowerCase())
         .filter(Boolean);
-      await upsertModelPricing({
+      const tierGroups = editor.tier_groups_text
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const res = await registerModel({
         model: editor.model.trim(),
         model_type: editor.model_type,
         display_name: editor.display_name.trim(),
@@ -211,9 +291,28 @@ export default function ModelsPage() {
         cached_input_micro_1k: Number(editor.cached_input_micro_1k) || 0,
         per_call_micro: Number(editor.per_call_micro) || 0,
         status: 1,
+        binding_mode: editor.binding_mode,
+        credential_id: editor.binding_mode === "credential" ? Number(editor.credential_id) : undefined,
+        channel_id: editor.binding_mode === "existing_channel" ? Number(editor.channel_id) : undefined,
+        channel_name: editor.channel_name.trim() || undefined,
+        upstream_model: editor.upstream_model.trim() || undefined,
+        tier_groups: tierGroups.length > 0 ? tierGroups : ["default", "vip", "enterprise"],
+        priority: Number(editor.priority) || 20,
+        weight: Number(editor.weight) || 100,
+        ...(editor.binding_mode === "new_credential"
+          ? {
+              credential_name: editor.credential_name.trim() || `${editor.model.trim()}-外部凭证`,
+              vendor: editor.vendor.trim(),
+              provider_type: editor.provider_type.trim(),
+              region: editor.region.trim(),
+              api_version: editor.api_version.trim(),
+              base_url: editor.base_url.trim(),
+              api_key: editor.api_key.trim(),
+            }
+          : {}),
       });
       setEditor(EMPTY_EDITOR);
-      setNotice(`已保存模型「${editor.model.trim()}」目录与计费配置，全局路由缓存已热更新`);
+      setNotice(res.message || `已保存模型「${editor.model.trim()}」目录与绑定配置，全局路由缓存已热更新`);
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存模型失败");
@@ -289,6 +388,13 @@ export default function ModelsPage() {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Link
+              href="/credentials"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
+            >
+              <KeySquare className="h-3.5 w-3.5" />
+              外部凭证库
+            </Link>
+            <Link
               href="/channels"
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-800 dark:bg-[#0f1624] dark:text-slate-300 dark:hover:bg-slate-800"
             >
@@ -305,7 +411,7 @@ export default function ModelsPage() {
             </button>
             <button
               type="button"
-              onClick={() => setEditor({ ...EMPTY_EDITOR, open: true })}
+              onClick={openNewModelModal}
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-500"
             >
               <Plus className="h-4 w-4" />
@@ -539,6 +645,7 @@ export default function ModelsPage() {
                         <div className="flex flex-wrap gap-2">
                           {it.bindings.map((b) => {
                             const vMeta = getVendorMeta(b.vendor, b.provider_type);
+                            const linkedCredName = channels.find((c) => c.id === b.channel_id)?.credential_name;
                             return (
                               <div
                                 key={`${it.model}-${b.channel_id}`}
@@ -551,6 +658,12 @@ export default function ModelsPage() {
                                 <span className="font-medium text-slate-800 dark:text-slate-200">
                                   #{b.channel_id} {b.channel_name}
                                 </span>
+                                {linkedCredName && (
+                                  <span className="inline-flex items-center gap-1 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300">
+                                    <KeySquare className="h-2.5 w-2.5" />
+                                    {linkedCredName}
+                                  </span>
+                                )}
                                 {b.region && (
                                   <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-400">
                                     {b.region}
@@ -610,12 +723,19 @@ export default function ModelsPage() {
         </div>
       </div>
 
-      {/* Add / Edit Model Metadata & Pricing Modal */}
+      {/* Add / Edit Model Metadata, Pricing & External Key Binding Modal */}
       {editor.open && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 px-4 backdrop-blur-xs dark:bg-black/70">
-          <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-[#0f1624]">
+          <div className="max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-[#0f1624]">
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-lg font-semibold text-slate-900 dark:text-white">注册 / 编辑模型目录与计费</h2>
+              <div>
+                <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
+                  {editor.isEdit ? `编辑模型「${editor.model}」配置与绑定` : "一站式注册模型并绑定外部 Key"}
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  配置模型标准名称、计费单价，并同步选择云厂商外部凭证 / 渠道即可直接上线路由。
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setEditor(EMPTY_EDITOR)}
@@ -763,6 +883,276 @@ export default function ModelsPage() {
                 </div>
               </div>
 
+              {/* Stage 9A Section 2: External Provider Key / Channel Binding */}
+              <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-3.5 dark:border-indigo-500/30 dark:bg-indigo-950/20">
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
+                      <KeySquare className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                      <span>绑定外部厂商 Key / 渠道</span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      可直接复用「外部凭证库」里的云厂商 Key，或现场录入新外部 Key 并自动创建路由渠道。
+                    </p>
+                  </div>
+                  <Link href="/credentials" className="text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400">
+                    管理外部凭证库 →
+                  </Link>
+                </div>
+
+                <div className="mb-3 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                  {[
+                    { key: "credential" as const, label: "复用外部凭证库 Key" },
+                    { key: "new_credential" as const, label: "现场录入新外部 Key" },
+                    { key: "existing_channel" as const, label: "绑定已有渠道" },
+                    { key: "none" as const, label: "仅保存模型目录" },
+                  ].map((tab) => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setEditor({ ...editor, binding_mode: tab.key })}
+                      className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                        editor.binding_mode === tab.key
+                          ? "border-indigo-600 bg-indigo-600 text-white shadow-xs"
+                          : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-300"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {editor.binding_mode === "credential" && (
+                  <div className="space-y-2.5">
+                    {credentials.length === 0 ? (
+                      <div className="rounded-lg border border-dashed border-slate-300 bg-white p-3 text-[11px] text-slate-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-400">
+                        外部凭证库暂无记录，请切换到「现场录入新外部 Key」或先前往外部凭证库新建。
+                      </div>
+                    ) : (
+                      <>
+                        <div>
+                          <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">选择外部云厂商凭证</label>
+                          <select
+                            value={editor.credential_id}
+                            onChange={(e) => setEditor({ ...editor, credential_id: Number(e.target.value) })}
+                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
+                          >
+                            {credentials.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                #{c.id} · {c.name} [{getVendorMeta(c.vendor, c.provider_type).label}] · {c.key_masked || "未设Key"}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                          <div>
+                            <label className="mb-1 block text-slate-700 dark:text-slate-300">新建渠道名称（可选）</label>
+                            <input
+                              value={editor.channel_name}
+                              onChange={(e) => setEditor({ ...editor, channel_name: e.target.value })}
+                              placeholder="留空则按 凭证名-模型 自动生成"
+                              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block text-slate-700 dark:text-slate-300">上游部署名映射（可选）</label>
+                            <input
+                              value={editor.upstream_model}
+                              onChange={(e) => setEditor({ ...editor, upstream_model: e.target.value })}
+                              placeholder="如 gpt-4o-eastasia-deploy"
+                              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
+                            />
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {editor.binding_mode === "new_credential" && (
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-slate-200 bg-white p-2 dark:border-slate-700 dark:bg-[#090d16]">
+                      <div className="flex flex-wrap gap-1">
+                        {VENDOR_PRESETS.map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => applyNewCredPreset(p.id)}
+                            className={`rounded border px-2 py-0.5 text-[10px] font-medium ${
+                              editor.vendor === p.vendor
+                                ? "border-indigo-500 bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200"
+                                : "border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                            }`}
+                          >
+                            {p.title}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setEditor({ ...editor, base_url: LOCAL_MOCK_URL })}
+                        className="text-[10px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                      >
+                        填充 Mock URL
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-slate-700 dark:text-slate-300">外部凭证名称</label>
+                        <input
+                          value={editor.credential_name}
+                          onChange={(e) => setEditor({ ...editor, credential_name: e.target.value })}
+                          placeholder="如：微软云东亚测试账号"
+                          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-slate-700 dark:text-slate-300">所属云厂商 & 协议</label>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <select
+                            value={editor.vendor}
+                            onChange={(e) => setEditor({ ...editor, vendor: e.target.value })}
+                            className="w-full rounded-lg border border-slate-300 bg-white px-2 py-2 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
+                          >
+                            {(Object.keys(VENDOR_META) as VendorKey[]).map((k) => (
+                              <option key={k} value={k}>
+                                {VENDOR_META[k].shortLabel}
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            value={editor.provider_type}
+                            onChange={(e) => setEditor({ ...editor, provider_type: e.target.value })}
+                            className="w-full rounded-lg border border-slate-300 bg-white px-2 py-2 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
+                          >
+                            <option value="openai">openai</option>
+                            <option value="azure_openai">azure_openai</option>
+                            <option value="anthropic">anthropic</option>
+                            <option value="mock">mock</option>
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                      <div className="sm:col-span-2">
+                        <label className="mb-1 block text-slate-700 dark:text-slate-300">上游 Endpoint Base URL *</label>
+                        <input
+                          required={editor.binding_mode === "new_credential"}
+                          value={editor.base_url}
+                          onChange={(e) => setEditor({ ...editor, base_url: e.target.value })}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-slate-700 dark:text-slate-300">区域 / API 版本</label>
+                        <input
+                          value={editor.provider_type === "azure_openai" ? editor.api_version : editor.region}
+                          onChange={(e) =>
+                            editor.provider_type === "azure_openai"
+                              ? setEditor({ ...editor, api_version: e.target.value })
+                              : setEditor({ ...editor, region: e.target.value })
+                          }
+                          placeholder={editor.provider_type === "azure_openai" ? "2024-10-21" : "eastasia"}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-slate-700 dark:text-slate-300">外部云厂商 API Key</label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type={showNewCredKey ? "text" : "password"}
+                            value={editor.api_key}
+                            onChange={(e) => setEditor({ ...editor, api_key: e.target.value })}
+                            placeholder="sk-... / Azure Key / 移动云 AK"
+                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowNewCredKey((v) => !v)}
+                            className="rounded-lg border border-slate-300 bg-white p-2 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          >
+                            {showNewCredKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                          </button>
+                        </div>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-slate-700 dark:text-slate-300">上游部署名映射（可选）</label>
+                        <input
+                          value={editor.upstream_model}
+                          onChange={(e) => setEditor({ ...editor, upstream_model: e.target.value })}
+                          placeholder="如 DeepSeek-R1-Distill-671B"
+                          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {editor.binding_mode === "existing_channel" && (
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-slate-700 dark:text-slate-300">选择已有上游渠道</label>
+                      <select
+                        value={editor.channel_id}
+                        onChange={(e) => setEditor({ ...editor, channel_id: Number(e.target.value) })}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
+                      >
+                        {channels.map((ch) => (
+                          <option key={ch.id} value={ch.id}>
+                            #{ch.id} {ch.name} [{getVendorMeta(ch.vendor, ch.provider_type).label}]
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-slate-700 dark:text-slate-300">上游部署名映射（可选）</label>
+                      <input
+                        value={editor.upstream_model}
+                        onChange={(e) => setEditor({ ...editor, upstream_model: e.target.value })}
+                        placeholder="留空则直接透传标准模型名"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {(editor.binding_mode === "credential" || editor.binding_mode === "new_credential") && (
+                  <div className="mt-2.5 grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-600 dark:text-slate-400">允许租户分组</label>
+                      <input
+                        value={editor.tier_groups_text}
+                        onChange={(e) => setEditor({ ...editor, tier_groups_text: e.target.value })}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] text-slate-900 outline-none dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-600 dark:text-slate-400">优先级</label>
+                      <input
+                        type="number"
+                        value={editor.priority}
+                        onChange={(e) => setEditor({ ...editor, priority: Number(e.target.value) })}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] text-slate-900 outline-none dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-600 dark:text-slate-400">权重</label>
+                      <input
+                        type="number"
+                        value={editor.weight}
+                        onChange={(e) => setEditor({ ...editor, weight: Number(e.target.value) })}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] text-slate-900 outline-none dark:border-slate-700 dark:bg-[#090d16] dark:text-white"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -776,7 +1166,11 @@ export default function ModelsPage() {
                   disabled={saving}
                   className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
                 >
-                  {saving ? "保存中..." : "保存模型并热更新"}
+                  {saving
+                    ? "保存中..."
+                    : editor.binding_mode === "none"
+                      ? "保存模型并热更新"
+                      : "注册模型并绑定路由"}
                 </button>
               </div>
             </form>

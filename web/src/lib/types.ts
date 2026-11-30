@@ -78,12 +78,15 @@ export interface RevealAPIKeyResponse {
 
 export interface Channel {
   id: number;
+  credential_id?: number;
+  credential_name?: string;
   name: string;
   vendor?: string;
   region?: string;
   api_version?: string;
   provider_type: "openai" | "azure_openai" | "anthropic" | "mock" | string;
   base_url: string;
+  extra_headers?: Record<string, string>;
   models: string[];
   model_mapping?: Record<string, string>;
   tier_groups: string[];
@@ -357,4 +360,82 @@ export interface StreamTelemetry {
   settledQuota: number;
   refundedQuota: number;
   errorMessage?: string;
+}
+
+export interface ProviderCredential {
+  id: number;
+  name: string;
+  vendor: string;
+  provider_type: "openai" | "azure_openai" | "anthropic" | "mock" | string;
+  region?: string;
+  base_url: string;
+  api_version?: string;
+  key_masked: string;
+  extra_headers?: Record<string, string>;
+  status: number;
+  remark?: string;
+  channel_count: number;
+  model_count: number;
+  bound_models?: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RevealCredentialResponse {
+  credential_id: number;
+  name: string;
+  api_key: string;
+  masked_key: string;
+}
+
+export interface RegisterModelPayload {
+  model: string;
+  model_type: string;
+  display_name?: string;
+  provider_owner?: string;
+  context_window?: number;
+  capabilities?: string[];
+  description?: string;
+  input_micro_per_1k: number;
+  output_micro_per_1k: number;
+  cached_input_micro_1k: number;
+  per_call_micro: number;
+  status?: number;
+  binding_mode?: "none" | "credential" | "new_credential" | "existing_channel" | string;
+  credential_id?: number;
+  channel_id?: number;
+  channel_name?: string;
+  upstream_model?: string;
+  tier_groups?: string[];
+  priority?: number;
+  weight?: number;
+  credential_name?: string;
+  vendor?: string;
+  provider_type?: string;
+  region?: string;
+  base_url?: string;
+  api_version?: string;
+  api_key?: string;
+  extra_headers?: Record<string, string>;
+}
+
+export interface RegisterModelResponse {
+  pricing: ModelPricing;
+  credential?: ProviderCredential | null;
+  channel?: Channel | null;
+  message: string;
+}
+
+export interface APIKeyAccessCheckResult {
+  api_key_id: number;
+  name: string;
+  tenant_id: number;
+  tier_group: string;
+  active: boolean;
+  expired: boolean;
+  expires_at?: string;
+  allowed_models?: string[];
+  accessible_models: string[];
+  blocked_models: string[];
+  message: string;
 }

@@ -3,7 +3,62 @@ package domain
 import (
 	"slices"
 	"strings"
+	"time"
 )
+
+const (
+	CredentialStatusEnabled  int8 = 1
+	CredentialStatusDisabled int8 = 2
+)
+
+// MaskSecret obscures the middle characters of an API key or secret token for UI display.
+func MaskSecret(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	r := []rune(trimmed)
+	if len(r) <= 8 {
+		return strings.Repeat("*", len(r))
+	}
+	return string(r[:4]) + "••••" + string(r[len(r)-4:])
+}
+
+// ProviderCredential represents a centralized reusable upstream cloud API key / secret bundle.
+type ProviderCredential struct {
+	ID           uint64            `json:"id"`
+	Name         string            `json:"name"`
+	Vendor       string            `json:"vendor"`
+	ProviderType string            `json:"provider_type"`
+	Region       string            `json:"region,omitempty"`
+	BaseURL      string            `json:"base_url"`
+	APIVersion   string            `json:"api_version,omitempty"`
+	APIKeyCipher string            `json:"-"`
+	KeyMasked    string            `json:"key_masked"`
+	ExtraHeaders map[string]string `json:"extra_headers,omitempty"`
+	Status       int8              `json:"status"` // 1 enabled, 2 disabled
+	Remark       string            `json:"remark,omitempty"`
+	ChannelCount int               `json:"channel_count"`
+	ModelCount   int               `json:"model_count"`
+	BoundModels  []string          `json:"bound_models,omitempty"`
+	CreatedAt    time.Time         `json:"created_at"`
+	UpdatedAt    time.Time         `json:"updated_at"`
+}
+
+// APIKeyAccessCheckResult describes live permission inspection for a downstream client API key.
+type APIKeyAccessCheckResult struct {
+	APIKeyID         uint64   `json:"api_key_id"`
+	Name             string   `json:"name"`
+	TenantID         uint64   `json:"tenant_id"`
+	TierGroup        string   `json:"tier_group"`
+	Active           bool     `json:"active"`
+	Expired          bool     `json:"expired"`
+	ExpiresAt        string   `json:"expires_at,omitempty"`
+	AllowedModels    []string `json:"allowed_models,omitempty"`
+	AccessibleModels []string `json:"accessible_models"`
+	BlockedModels    []string `json:"blocked_models"`
+	Message          string   `json:"message"`
+}
 
 // Cloud vendor / deployment identifiers, decoupled from wire protocol (ProviderType).
 const (

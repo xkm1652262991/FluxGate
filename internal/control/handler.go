@@ -29,6 +29,7 @@ type Handler struct {
 	cfg         *config.Config
 	tenantRepo  domain.TenantRepo
 	apiKeyRepo  domain.APIKeyRepo
+	credRepo    domain.CredentialRepo
 	channelRepo domain.ChannelRepo
 	ledgerRepo  domain.LedgerRepo
 	pricingRepo domain.ModelPricingRepo
@@ -72,6 +73,11 @@ func (h *Handler) SetPricingRepo(repo domain.ModelPricingRepo) {
 	h.pricingRepo = repo
 }
 
+// SetCredentialRepo attaches an optional CredentialRepo for centralized external cloud key management.
+func (h *Handler) SetCredentialRepo(repo domain.CredentialRepo) {
+	h.credRepo = repo
+}
+
 // SetAlertSubsystem attaches optional AlertRepo and AlertEngine for monitoring rules and webhook alerts.
 func (h *Handler) SetAlertSubsystem(repo domain.AlertRepo, eng *alert.Engine) {
 	h.alertRepo = repo
@@ -93,6 +99,14 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/admin/api-keys/{id}", h.withAdminAuth(h.handleDeleteAPIKey))
 	mux.HandleFunc("POST /api/admin/api-keys/{id}/reveal", h.withAdminAuth(h.handleRevealAPIKey))
 	mux.HandleFunc("POST /api/admin/api-keys/{id}/rotate", h.withAdminAuth(h.handleRotateAPIKey))
+	mux.HandleFunc("POST /api/admin/api-keys/{id}/test-access", h.withAdminAuth(h.handleTestAPIKeyAccess))
+
+	mux.HandleFunc("GET /api/admin/credentials", h.withAdminAuth(h.handleListCredentials))
+	mux.HandleFunc("POST /api/admin/credentials", h.withAdminAuth(h.handleCreateCredential))
+	mux.HandleFunc("PATCH /api/admin/credentials/{id}", h.withAdminAuth(h.handleUpdateCredential))
+	mux.HandleFunc("DELETE /api/admin/credentials/{id}", h.withAdminAuth(h.handleDeleteCredential))
+	mux.HandleFunc("POST /api/admin/credentials/{id}/reveal", h.withAdminAuth(h.handleRevealCredential))
+	mux.HandleFunc("POST /api/admin/credentials/{id}/test", h.withAdminAuth(h.handleTestCredential))
 
 	mux.HandleFunc("GET /api/admin/channels", h.withAdminAuth(h.handleListChannels))
 	mux.HandleFunc("GET /api/admin/channels/runtime-stats", h.withAdminAuth(h.handleChannelRuntimeStats))
@@ -110,6 +124,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/metrics/overview", h.withAdminAuth(h.handleMetricsOverview))
 
 	mux.HandleFunc("GET /api/admin/models", h.withAdminAuth(h.handleListModelsCatalog))
+	mux.HandleFunc("POST /api/admin/models/register", h.withAdminAuth(h.handleRegisterModel))
 	mux.HandleFunc("GET /api/admin/pricings", h.withAdminAuth(h.handleListPricings))
 	mux.HandleFunc("POST /api/admin/pricings", h.withAdminAuth(h.handleUpsertPricing))
 	mux.HandleFunc("DELETE /api/admin/pricings/{id}", h.withAdminAuth(h.handleDeletePricing))
@@ -464,7 +479,7 @@ func (h *Handler) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		CanReveal:        true,
 		Status:           domain.APIKeyStatusEnabled,
 		QuotaLimit:       quotaLimit,
-		AllowedModels:    body.AllowedModels,
+		AllowedModels:    cleanStringSlice(body.AllowedModels),
 		RPMLimit:         body.RPMLimit,
 		TPMLimit:         body.TPMLimit,
 		MaxInflight:      body.MaxInflight,
@@ -509,6 +524,7 @@ func (h *Handler) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
 		BudgetPeriod     *string    `json:"budget_period"`
 		BudgetLimitQuota *int64     `json:"budget_limit_quota"`
 		ExpiresAt        *time.Time `json:"expires_at"`
+		ClearExpiresAt   bool       `json:"clear_expires_at"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
@@ -524,7 +540,7 @@ func (h *Handler) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
 		existing.QuotaLimit = *body.QuotaLimit
 	}
 	if body.AllowedModels != nil {
-		existing.AllowedModels = body.AllowedModels
+		existing.AllowedModels = cleanStringSlice(body.AllowedModels)
 	}
 	if body.RPMLimit != nil && *body.RPMLimit > 0 {
 		existing.RPMLimit = *body.RPMLimit
@@ -550,7 +566,9 @@ func (h *Handler) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
 	if body.BudgetLimitQuota != nil {
 		existing.BudgetLimitQuota = max(int64(0), *body.BudgetLimitQuota)
 	}
-	if body.ExpiresAt != nil {
+	if body.ClearExpiresAt {
+		existing.ExpiresAt = nil
+	} else if body.ExpiresAt != nil {
 		existing.ExpiresAt = body.ExpiresAt
 	}
 
@@ -601,6 +619,7 @@ func (h *Handler) handleListChannels(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name         string            `json:"name"`
+		CredentialID uint64            `json:"credential_id"`
 		Vendor       string            `json:"vendor"`
 		Region       string            `json:"region"`
 		APIVersion   string            `json:"api_version"`
@@ -619,11 +638,54 @@ func (h *Handler) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	models := cleanStringSlice(body.Models)
-	if strings.TrimSpace(body.Name) == "" || strings.TrimSpace(body.BaseURL) == "" || len(models) == 0 {
+	name := strings.TrimSpace(body.Name)
+	provider := strings.ToLower(strings.TrimSpace(body.ProviderType))
+	vendor := strings.TrimSpace(body.Vendor)
+	region := strings.TrimSpace(body.Region)
+	apiVersion := strings.TrimSpace(body.APIVersion)
+	baseURL := strings.TrimSpace(body.BaseURL)
+	var cipherKey string
+	var credName string
+	var extraHeaders map[string]string
+
+	if body.CredentialID > 0 {
+		if h.credRepo == nil {
+			domain.ErrUpstreamFailure("credential repository not configured", nil).WriteJSON(w)
+			return
+		}
+		cred, err := h.credRepo.GetByID(r.Context(), body.CredentialID)
+		if err != nil {
+			writeRepoError(w, err)
+			return
+		}
+		if cred == nil {
+			domain.ErrNotFound("provider credential not found").WriteJSON(w)
+			return
+		}
+		credName = cred.Name
+		if provider == "" {
+			provider = cred.ProviderType
+		}
+		if vendor == "" {
+			vendor = cred.Vendor
+		}
+		if region == "" {
+			region = cred.Region
+		}
+		if baseURL == "" {
+			baseURL = cred.BaseURL
+		}
+		if apiVersion == "" {
+			apiVersion = cred.APIVersion
+		}
+		cipherKey = cred.APIKeyCipher
+		extraHeaders = cred.ExtraHeaders
+	}
+
+	if name == "" || baseURL == "" || len(models) == 0 {
 		domain.ErrInvalidRequest("name, base_url, and models are required", nil).WriteJSON(w)
 		return
 	}
-	provider := strings.ToLower(strings.TrimSpace(body.ProviderType))
 	if provider == "" {
 		provider = "openai"
 	}
@@ -631,31 +693,36 @@ func (h *Handler) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		domain.ErrInvalidRequest("invalid provider_type (must be openai, azure_openai, anthropic, or mock)", nil).WriteJSON(w)
 		return
 	}
-	vendor := domain.NormalizeVendor(body.Vendor, provider)
-	apiVersion := strings.TrimSpace(body.APIVersion)
+	vendor = domain.NormalizeVendor(vendor, provider)
 	if provider == "azure_openai" && apiVersion == "" {
 		apiVersion = adaptor.DefaultAzureAPIVersion
 	}
-	cipherKey, err := crypto.EncryptAESGCM(body.APIKey, h.aesKey)
-	if err != nil {
-		domain.ErrUpstreamFailure("failed to encrypt channel api key", err).WriteJSON(w)
-		return
+	if body.CredentialID == 0 || strings.TrimSpace(body.APIKey) != "" {
+		var err error
+		cipherKey, err = crypto.EncryptAESGCM(body.APIKey, h.aesKey)
+		if err != nil {
+			domain.ErrUpstreamFailure("failed to encrypt channel api key", err).WriteJSON(w)
+			return
+		}
 	}
 
 	ch := &domain.Channel{
-		Name:         strings.TrimSpace(body.Name),
-		Vendor:       vendor,
-		Region:       strings.TrimSpace(body.Region),
-		APIVersion:   apiVersion,
-		ProviderType: provider,
-		BaseURL:      strings.TrimSpace(body.BaseURL),
-		APIKeyCipher: cipherKey,
-		Models:       models,
-		ModelMapping: cleanStringMap(body.ModelMapping),
-		TierGroups:   cleanStringSlice(body.TierGroups),
-		Priority:     body.Priority,
-		Weight:       body.Weight,
-		Status:       body.Status,
+		Name:           name,
+		CredentialID:   body.CredentialID,
+		CredentialName: credName,
+		Vendor:         vendor,
+		Region:         region,
+		APIVersion:     apiVersion,
+		ProviderType:   provider,
+		BaseURL:        baseURL,
+		APIKeyCipher:   cipherKey,
+		ExtraHeaders:   extraHeaders,
+		Models:         models,
+		ModelMapping:   cleanStringMap(body.ModelMapping),
+		TierGroups:     cleanStringSlice(body.TierGroups),
+		Priority:       body.Priority,
+		Weight:         body.Weight,
+		Status:         body.Status,
 	}
 	if err := h.channelRepo.Create(r.Context(), ch); err != nil {
 		writeRepoError(w, err)
@@ -682,6 +749,7 @@ func (h *Handler) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 
 	var body struct {
 		Name         *string           `json:"name"`
+		CredentialID *uint64           `json:"credential_id"`
 		Vendor       *string           `json:"vendor"`
 		Region       *string           `json:"region"`
 		APIVersion   *string           `json:"api_version"`
@@ -701,6 +769,36 @@ func (h *Handler) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Name != nil {
 		existing.Name = strings.TrimSpace(*body.Name)
+	}
+	if body.CredentialID != nil {
+		if *body.CredentialID == 0 {
+			existing.CredentialID = 0
+			existing.CredentialName = ""
+			existing.ExtraHeaders = nil
+		} else {
+			if h.credRepo == nil {
+				domain.ErrUpstreamFailure("credential repository not configured", nil).WriteJSON(w)
+				return
+			}
+			cred, err := h.credRepo.GetByID(r.Context(), *body.CredentialID)
+			if err != nil {
+				writeRepoError(w, err)
+				return
+			}
+			if cred == nil {
+				domain.ErrNotFound("provider credential not found").WriteJSON(w)
+				return
+			}
+			existing.CredentialID = cred.ID
+			existing.CredentialName = cred.Name
+			existing.Vendor = cred.Vendor
+			existing.ProviderType = cred.ProviderType
+			existing.Region = cred.Region
+			existing.BaseURL = cred.BaseURL
+			existing.APIVersion = cred.APIVersion
+			existing.APIKeyCipher = cred.APIKeyCipher
+			existing.ExtraHeaders = cred.ExtraHeaders
+		}
 	}
 	if body.ProviderType != nil {
 		provider := strings.ToLower(strings.TrimSpace(*body.ProviderType))

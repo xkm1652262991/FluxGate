@@ -46,10 +46,31 @@ CREATE TABLE IF NOT EXISTS api_keys (
     KEY idx_tenant_id (tenant_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- 3. 上游供应商渠道表
+-- 3. 外部云厂商凭证池表 (Stage 9A)
+CREATE TABLE IF NOT EXISTS provider_credentials (
+    id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    name            VARCHAR(128)    NOT NULL COMMENT '外部凭证名称(全局唯一)',
+    vendor          VARCHAR(32)     NOT NULL DEFAULT 'openai_compat' COMMENT 'azure | cmcc | private | openai | anthropic | deepseek | openai_compat',
+    provider_type   VARCHAR(32)     NOT NULL DEFAULT 'openai' COMMENT 'openai | azure_openai | anthropic | mock',
+    region          VARCHAR(64)     NOT NULL DEFAULT '' COMMENT '区域/资源池标识',
+    base_url        VARCHAR(255)    NOT NULL COMMENT '默认接口Base URL',
+    api_version     VARCHAR(32)     NOT NULL DEFAULT '' COMMENT 'Azure OpenAI api-version',
+    api_key_cipher  TEXT            NOT NULL COMMENT 'AES-256-GCM 加密后的外部厂商API Key',
+    key_masked      VARCHAR(64)     NOT NULL DEFAULT '' COMMENT '脱敏展示指纹',
+    extra_headers   JSON            NULL     COMMENT '附加请求头键值对 JSON',
+    status          TINYINT         NOT NULL DEFAULT 1 COMMENT '1:启用 2:停用',
+    remark          VARCHAR(255)    NOT NULL DEFAULT '' COMMENT '备注说明',
+    created_at      DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    updated_at      DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    UNIQUE KEY uk_cred_name (name),
+    KEY idx_cred_vendor_status (vendor, status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 4. 上游供应商渠道表
 CREATE TABLE IF NOT EXISTS channels (
     id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     name            VARCHAR(64)     NOT NULL,
+    credential_id   BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '关联的外部凭证池ID(0表示独立内联密钥)',
     vendor          VARCHAR(32)     NOT NULL DEFAULT 'openai_compat' COMMENT '云厂商/部署形态: azure | cmcc | private | openai | anthropic | deepseek | openai_compat',
     region          VARCHAR(64)     NOT NULL DEFAULT '' COMMENT '所属区域或私有集群标识',
     api_version     VARCHAR(32)     NOT NULL DEFAULT '' COMMENT '上游协议版本(Azure OpenAI 必填如 2024-10-21)',
@@ -64,7 +85,8 @@ CREATE TABLE IF NOT EXISTS channels (
     status          TINYINT         NOT NULL DEFAULT 1 COMMENT '1:启用 2:手动禁用 3:L1硬熔断摘除',
     trip_reason     VARCHAR(255)    NOT NULL DEFAULT '' COMMENT '硬熔断原因记录(如401/402)',
     created_at      DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-    updated_at      DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
+    updated_at      DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    KEY idx_channels_credential_id (credential_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 4. 渠道能力倒排路由表 (随渠道变更在事务内同步维护，供内存索引秒级加载)

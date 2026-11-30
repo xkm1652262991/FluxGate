@@ -1,5 +1,6 @@
 import type {
   APIKey,
+  APIKeyAccessCheckResult,
   AlertEvent,
   AlertRule,
   AudioTranscriptionResponse,
@@ -15,10 +16,14 @@ import type {
   MetricsOverview,
   ModelCatalogResponse,
   ModelPricing,
+  ProviderCredential,
   QuotaLedgerEntry,
+  RegisterModelPayload,
+  RegisterModelResponse,
   RerankResponse,
   RevealAPIKeyResponse,
   RevealChannelKeyResponse,
+  RevealCredentialResponse,
   StreamTelemetry,
   Tenant,
   ToolCall,
@@ -180,6 +185,7 @@ export async function createAPIKey(payload: {
   name: string;
   quota_limit?: number;
   allowed_models?: string[];
+  expires_at?: string;
   rpm_limit?: number;
   tpm_limit?: number;
   max_inflight?: number;
@@ -199,7 +205,11 @@ export async function updateAPIKey(
       APIKey,
       "name" | "status" | "quota_limit" | "rpm_limit" | "tpm_limit" | "max_inflight" | "budget_period" | "budget_limit_quota"
     >
-  >,
+  > & {
+    allowed_models?: string[];
+    expires_at?: string | null;
+    clear_expires_at?: boolean;
+  },
 ): Promise<APIKey> {
   return adminFetch<APIKey>(`/api/admin/api-keys/${id}`, {
     method: "PATCH",
@@ -219,6 +229,10 @@ export async function rotateAPIKey(id: number): Promise<CreateAPIKeyResponse> {
   return adminFetch<CreateAPIKeyResponse>(`/api/admin/api-keys/${id}/rotate`, { method: "POST" });
 }
 
+export async function testAPIKeyAccess(id: number): Promise<APIKeyAccessCheckResult> {
+  return adminFetch<APIKeyAccessCheckResult>(`/api/admin/api-keys/${id}/test-access`, { method: "POST" });
+}
+
 export async function listChannels(): Promise<Channel[]> {
   const res = await adminFetch<{ items: Channel[] }>("/api/admin/channels");
   return res.items || [];
@@ -230,6 +244,7 @@ export async function listChannelRuntimeStats(): Promise<ChannelRuntimeStat[]> {
 }
 
 export async function createChannel(payload: {
+  credential_id?: number;
   name: string;
   vendor?: string;
   region?: string;
@@ -237,6 +252,7 @@ export async function createChannel(payload: {
   provider_type: string;
   base_url: string;
   api_key: string;
+  extra_headers?: Record<string, string>;
   models: string[];
   model_mapping?: Record<string, string>;
   tier_groups: string[];
@@ -252,6 +268,7 @@ export async function createChannel(payload: {
 export async function updateChannel(
   id: number,
   payload: {
+    credential_id?: number;
     name?: string;
     vendor?: string;
     region?: string;
@@ -259,6 +276,7 @@ export async function updateChannel(
     provider_type?: string;
     base_url?: string;
     api_key?: string;
+    extra_headers?: Record<string, string>;
     models?: string[];
     model_mapping?: Record<string, string>;
     tier_groups?: string[];
@@ -424,6 +442,72 @@ export async function upsertModelPricing(payload: {
 
 export async function deleteModelPricing(id: number): Promise<void> {
   await adminFetch(`/api/admin/pricings/${id}`, { method: "DELETE" });
+}
+
+export async function registerModel(payload: RegisterModelPayload): Promise<RegisterModelResponse> {
+  return adminFetch<RegisterModelResponse>("/api/admin/models/register", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listCredentials(): Promise<ProviderCredential[]> {
+  const res = await adminFetch<{ items: ProviderCredential[] }>("/api/admin/credentials");
+  return res.items || [];
+}
+
+export async function createCredential(payload: {
+  name: string;
+  vendor?: string;
+  provider_type: string;
+  region?: string;
+  base_url: string;
+  api_version?: string;
+  api_key: string;
+  extra_headers?: Record<string, string>;
+  status?: number;
+  remark?: string;
+}): Promise<ProviderCredential> {
+  return adminFetch<ProviderCredential>("/api/admin/credentials", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateCredential(
+  id: number,
+  payload: {
+    name?: string;
+    vendor?: string;
+    provider_type?: string;
+    region?: string;
+    base_url?: string;
+    api_version?: string;
+    api_key?: string;
+    extra_headers?: Record<string, string>;
+    status?: number;
+    remark?: string;
+  },
+): Promise<ProviderCredential> {
+  return adminFetch<ProviderCredential>(`/api/admin/credentials/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteCredential(id: number): Promise<void> {
+  await adminFetch(`/api/admin/credentials/${id}`, { method: "DELETE" });
+}
+
+export async function revealCredential(id: number): Promise<RevealCredentialResponse> {
+  return adminFetch<RevealCredentialResponse>(`/api/admin/credentials/${id}/reveal`, { method: "POST" });
+}
+
+export async function testCredential(id: number, model?: string): Promise<ChannelTestResult> {
+  return adminFetch<ChannelTestResult>(`/api/admin/credentials/${id}/test`, {
+    method: "POST",
+    body: JSON.stringify(model ? { model } : {}),
+  });
 }
 
 export function calculateEstimatedQuota(

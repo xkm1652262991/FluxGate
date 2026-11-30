@@ -1,9 +1,9 @@
 # FluxGate 企业模型网关平台架构与技术设计文档
 
 > **文档状态**：正式设计基线（迭代演进主文档）  
-> **当前版本**：`v1.0`（对应代码基线：`Stage 8B` / `master`）  
+> **当前版本**：`v1.1`（对应代码基线：`Stage 9A` / `master`）  
 > **适用对象**：平台架构师、后端与网关研发、运维 SRE、安全合规与接入方研发负责人  
-> **配套参考**：[tech-spec.md](file:///d:/antigravity-data/learn/FluxGate/docs/tech-spec.md)（底层契约与 Lua 细节） · [benchmark-report.md](file:///d:/antigravity-data/learn/FluxGate/docs/benchmark-report.md)（实测压测报告） · [roadmap-todo.md](file:///d:/antigravity-data/learn/FluxGate/docs/roadmap-todo.md)
+> **配套参考**：[tech-spec.md](file:///d:/antigravity-data/learn/FluxGate/docs/tech-spec.md)（底层契约与 Lua 细节） · [benchmark-report.md](file:///d:/antigravity-data/learn/FluxGate/docs/benchmark-report.md)（实测压测报告） · [stage9a-credentials-model-binding.md](file:///d:/antigravity-data/learn/FluxGate/docs/stage9a-credentials-model-binding.md)（Stage 9A 专题文档） · [roadmap-todo.md](file:///d:/antigravity-data/learn/FluxGate/docs/roadmap-todo.md)
 
 ---
 
@@ -182,10 +182,10 @@ flowchart LR
 | **多云适配** | Azure OpenAI Deployment 协议与 `api-key` / `api-version` 支持 | ✅ 已落地 | [azure_openai.go](file:///d:/antigravity-data/learn/FluxGate/internal/adaptor/azure_openai.go) |
 | **多云适配** | 移动云 MaaS / 私有云 vLLM / OpenAI 兼容 + `model_mapping` 别名改写 | ✅ 已落地 | [registry.go](file:///d:/antigravity-data/learn/FluxGate/internal/adaptor/registry.go) |
 | **多云适配** | 主动测活 `/test` 与上游模型自动发现合并 `/fetch-models` | ✅ 已落地 | [control/multicloud.go](file:///d:/antigravity-data/learn/FluxGate/internal/control/multicloud.go) |
-| **多云适配** | 自定义上游扩展 Header（`extra_headers`）与单渠道超时覆盖 | 🚧 Stage 9 规划 | 适配政企专有云及国内云额外鉴权字段 |
+| **多云适配** | 自定义上游扩展 Header（`extra_headers`）已随凭证/渠道生效；单渠道超时覆盖待 Stage 9B | ✅ 扩展 Header 已落地 · 🚧 超时参数 Stage 9B | [azure_openai.go](file:///d:/antigravity-data/learn/FluxGate/internal/adaptor/azure_openai.go) |
 | **密钥与凭证** | 上游密钥加密托管、一键查看/复制；客户端 API Key 托管、查看/复制/轮换 | ✅ 已落地 | [crypto.go](file:///d:/antigravity-data/learn/FluxGate/internal/pkg/crypto/crypto.go) · [control/multicloud.go](file:///d:/antigravity-data/learn/FluxGate/internal/control/multicloud.go) |
-| **密钥与凭证** | **独立外部凭证库 `/credentials` 与模型注册一站式绑定外部 Key** | 🚧 Stage 9 规划 | 解耦重复录入，一处换 Key 全局模型自动生效 |
-| **密钥与凭证** | **客户端 Key `allowed_models` 白名单与 `expires_at` 控制台配置 UI** | 🚧 Stage 9 规划 | 数据面已支持校验，前端弹窗与验权按钮待补全 |
+| **密钥与凭证** | **独立外部凭证库 `/credentials` 与模型注册一站式绑定外部 Key** | ✅ 已落地（Stage 9A） | [control/credentials.go](file:///d:/antigravity-data/learn/FluxGate/internal/control/credentials.go) · [credentials/page.tsx](file:///d:/antigravity-data/learn/FluxGate/web/src/app/credentials/page.tsx) |
+| **密钥与凭证** | **客户端 Key `allowed_models` 白名单、`expires_at` 控制台配置与原地验权** | ✅ 已落地（Stage 9A） | [tenants/page.tsx](file:///d:/antigravity-data/learn/FluxGate/web/src/app/tenants/page.tsx) · [e2e_stage9a_test.go](file:///d:/antigravity-data/learn/FluxGate/internal/server/e2e_stage9a_test.go) |
 | **流量治理** | 三维 Redis Lua 限流（并发流 In-flight + $O(1)$ RPM + 延迟回填 TPM） | ✅ 已落地 | [limiter.go](file:///d:/antigravity-data/learn/FluxGate/internal/ratelimit/limiter.go) |
 | **流量治理** | 两阶段 `Reserve/Settle/Release` 配额账本 + 崩溃孤儿 `Reconciler` 自愈 | ✅ 已落地 | [manager.go](file:///d:/antigravity-data/learn/FluxGate/internal/quota/manager.go) · [reconciler.go](file:///d:/antigravity-data/learn/FluxGate/internal/quota/reconciler.go) |
 | **流量治理** | 租户与 API Key 按日 / 按月周期预算（Lazy Rollover 零开销自动清零） | ✅ 已落地 | [entities.go](file:///d:/antigravity-data/learn/FluxGate/internal/domain/entities.go) |
@@ -345,7 +345,7 @@ $$\text{CostScore} = \frac{(\text{EWMA\_TTFT} + 20.0 \times \text{EWMA\_TPOT}) \
 | `/models`（模型管理中心） | ✅ 已落地 | 模型目录元数据、能力标签、微配额单价配置、逻辑名 → 上游名跨云绑定状态全景、一键**绑定到云渠道** |
 | `/tenants`（租户与配额账本） | ✅ 已落地 | 实时对照 Redis 热余额与预冻结 vs DB 账本、租户/Key 日月周期预算配置、签发/复制/查看/轮换虚拟 Key、不可变流水与审计页签 |
 | `/playground`（流式演练场） | ✅ 已落地 | 统一调试 Chat（含推理思考链/Tool Calls）、Anthropic `/v1/messages`、Embeddings、Rerank、文生图、语音 TTS/STT 并实时回传遥测耗时与费用 |
-| `/credentials`（**外部凭证库**） | 🚧 Stage 9A | **集中管理云厂商外部 API Key / Base URL / 扩展 Header，展示被哪些模型/渠道引用，支持单处更新全局密钥、测活与复制** |
+| `/credentials`（**外部凭证库**） | ✅ 已落地（Stage 9A） | **集中管理云厂商外部 API Key / Base URL / 扩展 Header，展示引用渠道与模型，支持单处更新全局同步、测活与复制** |
 | `/reports`（**成本账单与导出**） | 📋 Stage 10 | 按部门、应用、模型、云厂商汇总日报/月报与微配额对账明细，支持 CSV/JSON 财务导出 |
 | `/audit`（**安全与变更审计**） | 📋 Stage 10 | 记录登录、查看/轮换密钥、渠道配置修改、预算调整、调价等管理行为 Before/After 快照 |
 
@@ -360,12 +360,13 @@ $$\text{CostScore} = \frac{(\text{EWMA\_TTFT} + 20.0 \times \text{EWMA\_TPOT}) \
 
 ### 6.1. MySQL 8.0 核心数据表总览
 
-#### A. 已投产运行表（Migrations `001` ~ `007` 共 9 张表）
+#### A. 已投产运行表（Migrations `001` ~ `008` 共 10 张表）
 | 表名 | 职责描述 | 核心字段与索引要点 |
 | :--- | :--- | :--- |
+| `provider_credentials` | 独立外部云厂商凭证池（Stage 9A） | `id`, `name`, `vendor`, `provider_type`, `region`, `base_url`, `api_version`, `api_key_cipher`, `key_masked`, `extra_headers (JSON)`, `status`, `remark`；变更自动同步关联渠道 |
 | `tenants` | 企业租户/部门工作空间 | `id`, `name`, `tier_group`, `status`, `total_quota`, `used_quota`, `rpm_limit`, `tpm_limit`, `max_inflight`, `budget_period`, `budget_limit_quota`, `budget_used_quota`, `budget_period_key`；索引 `idx_tier_status` |
 | `api_keys` | 业务应用访问凭据 | `id`, `tenant_id`, `name`, `key_prefix`, `key_hash (UNIQUE)`, `key_cipher (AES-GCM 托管)`, `status`, `quota_limit`, `used_quota`, `allowed_models (JSON)`, `rpm/tpm/inflight`, `budget_*`, `expires_at`；索引 `uk_key_hash`, `idx_tenant_id` |
-| `channels` | 多云上游渠道接入 | `id`, `name`, `vendor` (`azure`/`cmcc`/`private`/`openai`...), `region`, `api_version`, `provider_type` (`openai`/`azure_openai`/`anthropic`/`mock`), `base_url`, `api_key_cipher`, `models (JSON)`, `model_mapping (JSON)`, `tier_groups (JSON)`, `priority`, `weight`, `status`, `trip_reason` |
+| `channels` | 多云上游渠道接入 | `id`, `credential_id` (`idx_channels_credential_id`), `name`, `vendor` (`azure`/`cmcc`/`private`/`openai`...), `region`, `api_version`, `provider_type` (`openai`/`azure_openai`/`anthropic`/`mock`), `base_url`, `api_key_cipher`, `models (JSON)`, `model_mapping (JSON)`, `tier_groups (JSON)`, `priority`, `weight`, `status`, `trip_reason` |
 | `channel_abilities` | 渠道能力倒排路由表 | `tier_group`, `model`, `channel_id`, `enabled`, `priority`, `weight`；唯一索引 `uk_group_model_channel`, 覆盖索引 `idx_route_lookup (tier_group, model, enabled, priority DESC)`，事务内随渠道自动同步 |
 | `quota_ledger` | **不可变资金流水账本（唯一事实源）** | `request_id`, `tenant_id`, `api_key_id`, `event_type` (`1:消费结算 2:授信充值 3:对账冲正`), `delta_quota`, `prompt_tokens`, `completion_tokens`；唯一防重索引 `uk_req_event (request_id, event_type)` |
 | `usage_logs` | 全链路请求可观测与排障审计表 | `request_id (UNIQUE)`, `tenant_id`, `api_key_id`, `endpoint`, `channel_id`, `provider_type`, `requested_model`, `actual_model`, `is_stream`, `status_code`, `prompt_tokens`, `completion_tokens`, `reserved_quota`, `cost_quota`, `ttft_ms`, `total_latency_ms`, `retry_count`, `finish_status`, `error_code`, `error_detail`, `request_summary`, `response_summary`, `attempts_json (JSON)`；索引 `idx_created_at`, `idx_tenant_created`, `idx_channel_created` |
@@ -373,10 +374,9 @@ $$\text{CostScore} = \frac{(\text{EWMA\_TTFT} + 20.0 \times \text{EWMA\_TPOT}) \
 | `alert_rules` | 主动监控告警规则表 | `name`, `rule_type` (`breaker_open`/`error_rate`/`budget_threshold`), `threshold_value`, `cooldown_sec`, `webhook_type` (`feishu`/`dingtalk`/`wecom`/`generic`), `webhook_url`, `enabled` |
 | `alert_events` | 告警触发历史日志表 | `rule_id`, `rule_name`, `rule_type`, `severity`, `dedup_key`, `title`, `message`, `webhook_status`, `webhook_error`；索引 `idx_alert_created` |
 
-#### B. 规划新增表（Stage 9 ~ 10）
+#### B. 规划新增表（Stage 9B ~ 10）
 | 规划表名 | 归属阶段 | 用途与关键设计字段 |
 | :--- | :--- | :--- |
-| `provider_credentials` | Stage 9A | 独立外部云厂商凭证池：`id`, `name`, `vendor`, `provider_type`, `region`, `base_url`, `api_version`, `api_key_cipher`, `extra_headers (JSON)`, `status`, `remark`；`channels` 增加 `credential_id` 可选外键引用 |
 | `model_fallbacks` | Stage 9B | 跨模型自动降级规则：`source_model`, `target_models (JSON 有序降级链)`, `trigger_policy` (`on_error`/`on_rate_limit`/`context_overflow`), `priority`, `enabled` |
 | `admin_audit_logs` | Stage 10 | 管理操作审计留痕：`id`, `actor`, `action`, `resource_type`, `resource_id`, `before_json`, `after_json`, `client_ip`, `created_at` |
 | `usage_daily` | Stage 10 | 日维度聚合成本报表表：`stat_date`, `tenant_id`, `api_key_id`, `model`, `channel_id`, `req_count`, `success_count`, `total_tokens`, `total_cost_quota`, `p95_ttft_ms` |
@@ -432,9 +432,9 @@ $$\text{CostScore} = \frac{(\text{EWMA\_TTFT} + 20.0 \times \text{EWMA\_TPOT}) \
 
 | 接口分组 | 已落地端点 | Stage 9 规划扩展端点 |
 | :--- | :--- | :--- |
-| **租户与虚拟密钥** | `GET/POST /api/admin/tenants`, `PATCH /api/admin/tenants/{id}`, `POST /api/admin/tenants/{id}/grant`<br>`GET/POST /api/admin/api-keys`, `PATCH/DELETE /api/admin/api-keys/{id}`, `POST /api/admin/api-keys/{id}/reveal`, `POST /api/admin/api-keys/{id}/rotate` | `POST /api/admin/api-keys/{id}/test-access`（原地验权清单） |
-| **外部凭证与渠道** | `GET/POST /api/admin/channels`, `PATCH/DELETE /api/admin/channels/{id}`, `GET /api/admin/channels/runtime-stats`<br>`POST /api/admin/channels/{id}/reset-breaker`, `POST /api/admin/channels/{id}/reveal-key`, `POST /api/admin/channels/{id}/test`, `POST /api/admin/channels/{id}/fetch-models` | `GET/POST /api/admin/credentials`, `PATCH/DELETE /api/admin/credentials/{id}`, `POST /api/admin/credentials/{id}/reveal`, `POST /api/admin/credentials/{id}/test` |
-| **模型目录与定价** | `GET /api/admin/models`（聚合目录、定价与跨云实时绑定）<br>`GET/POST /api/admin/pricings`, `DELETE /api/admin/pricings/{id}` | `POST /api/admin/models/register`（模型注册并一站式绑定外部凭证与渠道）<br>`GET/POST/DELETE /api/admin/fallbacks`（跨模型降级规则） |
+| **租户与虚拟密钥** | `GET/POST /api/admin/tenants`, `PATCH /api/admin/tenants/{id}`, `POST /api/admin/tenants/{id}/grant`<br>`GET/POST /api/admin/api-keys`, `PATCH/DELETE /api/admin/api-keys/{id}`, `POST /api/admin/api-keys/{id}/reveal`, `POST /api/admin/api-keys/{id}/rotate`, `POST /api/admin/api-keys/{id}/test-access`（原地验权） | — |
+| **外部凭证与渠道** | `GET/POST /api/admin/credentials`, `PATCH/DELETE /api/admin/credentials/{id}`, `POST /api/admin/credentials/{id}/reveal`, `POST /api/admin/credentials/{id}/test`<br>`GET/POST /api/admin/channels`, `PATCH/DELETE /api/admin/channels/{id}`, `GET /api/admin/channels/runtime-stats`<br>`POST /api/admin/channels/{id}/reset-breaker`, `POST /api/admin/channels/{id}/reveal-key`, `POST /api/admin/channels/{id}/test`, `POST /api/admin/channels/{id}/fetch-models` | — |
+| **模型目录与定价** | `GET /api/admin/models`（聚合目录、定价与跨云实时绑定）<br>`POST /api/admin/models/register`（模型注册并一站式绑定外部凭证与渠道）<br>`GET/POST /api/admin/pricings`, `DELETE /api/admin/pricings/{id}` | `GET/POST/DELETE /api/admin/fallbacks`（Stage 9B 跨模型降级规则） |
 | **观测、账本与告警** | `GET /api/admin/logs`, `GET /api/admin/logs/{request_id}`, `GET /api/admin/ledger`, `GET /api/admin/metrics/overview`<br>`GET/POST /api/admin/alerts/rules`, `DELETE /api/admin/alerts/rules/{id}`, `POST /api/admin/alerts/rules/{id}/test`, `POST /api/admin/alerts/evaluate`, `GET /api/admin/alerts/events` | `GET /api/admin/reports/usage`（日/月部门成本与导出）<br>`GET /api/admin/audit-logs`（管理操作审计查询） |
 
 ### 7.3. 运维探针与指标接口
@@ -474,11 +474,11 @@ $$\text{CostScore} = \frac{(\text{EWMA\_TTFT} + 20.0 \times \text{EWMA\_TPOT}) \
 
 | 编号 | 差距领域 | 行业参考标准（LiteLLM / 飞书方案） | FluxGate 当前现状 | 补齐策略与优先级 |
 | :--- | :--- | :--- | :--- | :--- |
-| **G1** | **外部凭证池独立管理（`/credentials`）** | 外部云厂商 API Key 作为独立一级实体集中管理，支持多模型/多渠道复用、一键更换与引用计数 | 外部 Key 仅附着在每条渠道上，跨渠道复用同一个 Azure/移动云账号需重复粘贴，改 Key 要逐条编辑 | 🔴 **Stage 9A** |
-| **G2** | **模型注册一站式绑定外部 Key** | `Add Model` 表单可同步选择或当场创建外部 Key 并绑定上游部署名，一步即可调通 | `/models` 新增仅写入定价字典，`channels` 绑定割裂在另一个页面，容易让人误解“不能绑外部 Key” | 🔴 **Stage 9A** |
-| **G3** | **虚拟 Key 白名单与有效期前端闭环** | 签发 Key 时直接勾选可访问的模型/模型组并配置到期日，支持原地权限预览 | 后端 `allowed_models` 和 `expires_at` 逻辑已具备，但 `/tenants` 前端页面未暴露任何配置或展示控件 | 🔴 **Stage 9A** |
+| **G1** | **外部凭证池独立管理（`/credentials`）** | 外部云厂商 API Key 作为独立一级实体集中管理，支持多模型/多渠道复用、一键更换与引用计数 | 新增 `provider_credentials` + `/credentials` 页面与密钥同步联动 | ✅ **Stage 9A 已落地** |
+| **G2** | **模型注册一站式绑定外部 Key** | `Add Model` 表单可同步选择或当场创建外部 Key 并绑定上游部署名，一步即可调通 | `POST /api/admin/models/register` 与 `/models` 四模式注册弹窗已闭环 | ✅ **Stage 9A 已落地** |
+| **G3** | **虚拟 Key 白名单与有效期前端闭环** | 签发 Key 时直接勾选可访问的模型/模型组并配置到期日，支持原地权限预览 | `/tenants` 已补齐白名单芯片、到期预设与「验权」弹窗 | ✅ **Stage 9A 已落地** |
 | **G4** | **跨模型自动降级（Fallbacks）** | 支持配置跨模型降级链（如主模型全挂后降级到替代模型，或超上下文长度自动切长窗模型） | 仅支持“同模型跨渠道”重试，无法配置 `gpt-4o → deepseek-v3` 跨模型兜底 | 🟠 **Stage 9B** |
-| **G5** | **自定义请求头与单渠道超时** | 凭证/渠道支持自定义扩展 Headers（如移动云/专有云必填租户标识）和模型粒度超时参数 | 上游转发头硬编码（`Bearer`/`api-key`/`x-api-key`），对非标政企网关扩展头部缺少配置能力 | 🟠 **Stage 9B** |
+| **G5** | **自定义请求头与单渠道超时** | 凭证/渠道支持自定义扩展 Headers（如移动云/专有云必填租户标识）和模型粒度超时参数 | **`extra_headers` 已随 Stage 9A 凭证库落地**；单渠道超时覆盖待 Stage 9B | 🟠 **部分落地 / 9B** |
 | **G6** | **管理操作变更审计日志（`audit_logs`）** | 谁在何时查看/轮换了 Key、修改了预算、调了单价或停用了渠道，均有 Before/After 审计表可查 | 当前仅审计业务请求日志 `usage_logs`，缺少管理员后台操作审计表 | 🟠 **Stage 10** |
 | **G7** | **价格版本锁定与对账报表（`usage_daily`）** | 调用记录绑定 `price_rule_version_id`、`estimated` 标记与 `billing_status`；支持按部门/应用导出日报月报 | 实时读取当前单价结算，调价后缺乏历史版本溯源表与专门的成本财务导出页面 | 🟡 **Stage 10** |
 | **G8** | **配置灰度发布与 YAML 声明式导入导出** | 路由与定价配置支持版本号管理、一键导出/导入以及发布前影响范围预览或快速回滚 | 变更即时生效全集群，缺少配置快照对比、一键回滚和声明式导入导出 | 🟡 **Stage 10** |
@@ -489,8 +489,8 @@ $$\text{CostScore} = \frac{(\text{EWMA\_TTFT} + 20.0 \times \text{EWMA\_TPOT}) \
 
 | 迭代阶段 | 主题目标 | 核心交付清单 | 验收里程碑 |
 | :--- | :--- | :--- | :--- |
-| **Stage 9A** *(下一迭代核心)* | **外部凭证池 + 一站式绑 Key 注册模型 + 下游 Key 权限闭环** | 1. 新增 `provider_credentials` 表及 `/api/admin/credentials*` + `/credentials` 页面（外部 Key 集中保管、查看/复制、测活、关联渠道/模型统计）；<br>2. 改造 `/models`「注册模型」为**“模型目录 + 单价 + 绑定外部凭证（或现场填外部 Key）+ 映射名”**一体化工作流；<br>3. `/tenants` 补齐虚拟 Key 模型白名单 `allowed_models`、过期时间 `expires_at` 配置与「一键验权」能力。 | 管理员可在新页面集中盘点全部云厂商 Key，新增一个新模型并绑定外部 Key 在 1 个弹窗内 30 秒完成，且能当场用受限虚拟 Key 验证白名单拦截生效 |
-| **Stage 9B** | **跨模型 Fallbacks 与扩展请求头适配** | 1. `model_fallbacks` 配置与代理层同模型耗尽后跨模型自动切换（记录清晰 fallback 轨迹）；<br>2. 凭证与渠道级 `extra_headers` 注入及上游超时的每渠道自定义配置。 | 模拟主模型全渠道 `503` 熔断时，请求无感切换备用模型返回 `200`，并在 `/logs` 抽屉展示完整降级链路 |
+| **Stage 9A** *(✅ 已落地)* | **外部凭证池 + 一站式绑 Key 注册模型 + 下游 Key 权限闭环** | 1. 新增 `provider_credentials` 表、`extra_headers` 注入及 `/api/admin/credentials*` + `/credentials` 页面（外部 Key 集中保管、查看/复制、测活、关联统计、删除保护）；<br>2. 改造 `/models`「注册模型」为**“模型目录 + 单价 + 绑定外部凭证（或现场填外部 Key）+ 映射名”**一体化工作流；<br>3. `/tenants` 补齐虚拟 Key 模型白名单 `allowed_models`、过期时间 `expires_at` 配置与「验权」能力。 | 见专题设计 [stage9a-credentials-model-binding.md](file:///d:/antigravity-data/learn/FluxGate/docs/stage9a-credentials-model-binding.md) 与 E2E 测试全通过 |
+| **Stage 9B** *(下一迭代)* | **跨模型 Fallbacks 与单渠道超时覆盖** | 1. `model_fallbacks` 配置与代理层同模型耗尽后跨模型自动切换（记录清晰 fallback 轨迹）；<br>2. 单渠道/单模型级别的请求与首字超时自定义覆盖。 | 模拟主模型全渠道 `503` 熔断时，请求无感切换备用模型返回 `200`，并在 `/logs` 抽屉展示完整降级链路 |
 | **Stage 10** | **操作审计、价格版本快照与成本报表中心** | 1. `admin_audit_logs` + `/audit` 页面，强制记录密钥查看/轮换与策略配置变更；<br>2. 价格版本锁定（`price_rule_version_id`）+ `estimated` 标记 + `usage_daily` 异步日汇总与 `/reports` 成本导出页；<br>3. 渠道/模型/定价配置 JSON/YAML 导出与导入工具。 | 任何密钥查看操作均有明确 Before/After 审计记录；调价后历史重算无偏差；支持一键导出当月部门/模型成本账单 CSV |
 | **Stage 11** | **内容安全护栏、语义缓存与企业 IAM/云生态扩展** | 1. 接入 `ContentGuardrail` 前置敏感信息脱敏与注入阻断（DLP/PII）；<br>2. Redis Exact & Semantic Prompt Cache；<br>3. 企业 OIDC 单点登录与租户管理员/财务/审计多角色 RBAC；<br>4. 按需补充 AWS Bedrock / GCP Vertex AI 与 MCP 注册治理。 | 实现含敏感字段外呼阻断/自动脱敏与命中缓存 `TTFT < 5ms` 零上游消耗 |
 
@@ -504,3 +504,4 @@ $$\text{CostScore} = \frac{(\text{EWMA\_TTFT} + 20.0 \times \text{EWMA\_TPOT}) \
 | 版本 | 日期 | 修订人 / 基线 | 核心变更说明 |
 | :--- | :--- | :--- | :--- |
 | **v1.0** | 2026-11-30 | `Stage 8B` (`725b374`) | 对标行业企业模型网关建设方案与 LiteLLM，建立 FluxGate 全局产品与技术主设计文档，固化已落地架构、实库/Redis 契约、压测结论及 Stage 9~11 差距补齐路线图 |
+| **v1.1** | 2026-11-30 | `Stage 9A` | 落地外部凭证池（`provider_credentials` + `/credentials`）、模型注册一站式绑外部 Key（`/api/admin/models/register`）、`extra_headers` 注入与虚拟 Key 白名单/过期/验权控制闭环；同步更新文档状态 |

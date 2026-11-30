@@ -57,14 +57,16 @@ func NewStore(db *sql.DB) *Store {
 
 type tenantRepoView struct{ s *Store }
 type apiKeyRepoView struct{ s *Store }
+type credentialRepoView struct{ s *Store }
 type channelRepoView struct{ s *Store }
 type ledgerRepoView struct{ s *Store }
 type pricingRepoView struct{ s *Store }
 type alertRepoView struct{ s *Store }
 
-func (s *Store) TenantRepo() domain.TenantRepo        { return tenantRepoView{s: s} }
-func (s *Store) APIKeyRepo() domain.APIKeyRepo        { return apiKeyRepoView{s: s} }
-func (s *Store) ChannelRepo() domain.ChannelRepo      { return channelRepoView{s: s} }
+func (s *Store) TenantRepo() domain.TenantRepo         { return tenantRepoView{s: s} }
+func (s *Store) APIKeyRepo() domain.APIKeyRepo         { return apiKeyRepoView{s: s} }
+func (s *Store) CredentialRepo() domain.CredentialRepo { return credentialRepoView{s: s} }
+func (s *Store) ChannelRepo() domain.ChannelRepo       { return channelRepoView{s: s} }
 func (s *Store) LedgerRepo() domain.LedgerRepo        { return ledgerRepoView{s: s} }
 func (s *Store) PricingRepo() domain.ModelPricingRepo { return pricingRepoView{s: s} }
 func (s *Store) AlertRepo() domain.AlertRepo          { return alertRepoView{s: s} }
@@ -432,14 +434,15 @@ func (v apiKeyRepoView) Delete(ctx context.Context, id uint64) error {
 
 // --- ChannelRepo ---
 
-const channelCols = `id, name, vendor, region, api_version, provider_type, base_url, api_key_cipher, models, model_mapping, tier_groups, priority, weight, status, trip_reason, created_at, updated_at`
+const channelSelectFrom = `SELECT c.id, c.name, c.credential_id, COALESCE(pc.name, ''), c.vendor, c.region, c.api_version, c.provider_type, c.base_url, IF(c.credential_id > 0 AND pc.id IS NOT NULL, pc.api_key_cipher, c.api_key_cipher), pc.extra_headers, c.models, c.model_mapping, c.tier_groups, c.priority, c.weight, c.status, c.trip_reason, c.created_at, c.updated_at FROM channels c LEFT JOIN provider_credentials pc ON c.credential_id = pc.id`
 
 func scanChannel(row interface{ Scan(...any) error }) (*domain.Channel, error) {
 	var ch domain.Channel
-	var modelsRaw, mappingRaw, groupsRaw sql.NullString
+	var extraHdrRaw, modelsRaw, mappingRaw, groupsRaw sql.NullString
 	err := row.Scan(
-		&ch.ID, &ch.Name, &ch.Vendor, &ch.Region, &ch.APIVersion, &ch.ProviderType, &ch.BaseURL, &ch.APIKeyCipher,
-		&modelsRaw, &mappingRaw, &groupsRaw,
+		&ch.ID, &ch.Name, &ch.CredentialID, &ch.CredentialName,
+		&ch.Vendor, &ch.Region, &ch.APIVersion, &ch.ProviderType, &ch.BaseURL, &ch.APIKeyCipher,
+		&extraHdrRaw, &modelsRaw, &mappingRaw, &groupsRaw,
 		&ch.Priority, &ch.Weight, &ch.Status, &ch.TripReason,
 		&ch.CreatedAt, &ch.UpdatedAt,
 	)
@@ -447,6 +450,9 @@ func scanChannel(row interface{ Scan(...any) error }) (*domain.Channel, error) {
 		return nil, err
 	}
 	ch.Vendor = domain.NormalizeVendor(ch.Vendor, ch.ProviderType)
+	if extraHdrRaw.Valid && extraHdrRaw.String != "" && extraHdrRaw.String != "null" {
+		_ = json.Unmarshal([]byte(extraHdrRaw.String), &ch.ExtraHeaders)
+	}
 	if modelsRaw.Valid && modelsRaw.String != "" {
 		_ = json.Unmarshal([]byte(modelsRaw.String), &ch.Models)
 	}
@@ -460,7 +466,7 @@ func scanChannel(row interface{ Scan(...any) error }) (*domain.Channel, error) {
 }
 
 func (v channelRepoView) GetByID(ctx context.Context, id uint64) (*domain.Channel, error) {
-	ch, err := scanChannel(v.s.db.QueryRowContext(ctx, `SELECT `+channelCols+` FROM channels WHERE id = ?`, id))
+	ch, err := scanChannel(v.s.db.QueryRowContext(ctx, channelSelectFrom+` WHERE c.id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -468,7 +474,7 @@ func (v channelRepoView) GetByID(ctx context.Context, id uint64) (*domain.Channe
 }
 
 func (v channelRepoView) List(ctx context.Context) ([]domain.Channel, error) {
-	rows, err := v.s.db.QueryContext(ctx, `SELECT `+channelCols+` FROM channels ORDER BY priority DESC, id ASC`)
+	rows, err := v.s.db.QueryContext(ctx, channelSelectFrom+` ORDER BY c.priority DESC, c.id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -568,9 +574,9 @@ func (v channelRepoView) Create(ctx context.Context, ch *domain.Channel) error {
 	defer func() { _ = tx.Rollback() }()
 
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO channels (name, vendor, region, api_version, provider_type, base_url, api_key_cipher, models, model_mapping, tier_groups, priority, weight, status, trip_reason)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		ch.Name, ch.Vendor, ch.Region, ch.APIVersion, ch.ProviderType, ch.BaseURL, ch.APIKeyCipher, string(modelsB), mappingJSON,
+		`INSERT INTO channels (name, credential_id, vendor, region, api_version, provider_type, base_url, api_key_cipher, models, model_mapping, tier_groups, priority, weight, status, trip_reason)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ch.Name, ch.CredentialID, ch.Vendor, ch.Region, ch.APIVersion, ch.ProviderType, ch.BaseURL, ch.APIKeyCipher, string(modelsB), mappingJSON,
 		string(groupsB), ch.Priority, ch.Weight, ch.Status, ch.TripReason,
 	)
 	if err != nil {
@@ -620,8 +626,8 @@ func (v channelRepoView) Update(ctx context.Context, ch *domain.Channel) error {
 	defer func() { _ = tx.Rollback() }()
 
 	res, err := tx.ExecContext(ctx,
-		`UPDATE channels SET name = ?, vendor = ?, region = ?, api_version = ?, provider_type = ?, base_url = ?, api_key_cipher = ?, models = ?, model_mapping = ?, tier_groups = ?, priority = ?, weight = ?, status = ?, trip_reason = ? WHERE id = ?`,
-		ch.Name, ch.Vendor, ch.Region, ch.APIVersion, ch.ProviderType, ch.BaseURL, ch.APIKeyCipher, string(modelsB), mappingJSON,
+		`UPDATE channels SET name = ?, credential_id = ?, vendor = ?, region = ?, api_version = ?, provider_type = ?, base_url = ?, api_key_cipher = ?, models = ?, model_mapping = ?, tier_groups = ?, priority = ?, weight = ?, status = ?, trip_reason = ? WHERE id = ?`,
+		ch.Name, ch.CredentialID, ch.Vendor, ch.Region, ch.APIVersion, ch.ProviderType, ch.BaseURL, ch.APIKeyCipher, string(modelsB), mappingJSON,
 		string(groupsB), ch.Priority, ch.Weight, ch.Status, ch.TripReason, ch.ID,
 	)
 	if err != nil {

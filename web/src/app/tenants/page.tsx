@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { CalendarClock, Check, Coins, Copy, Eye, EyeOff, KeyRound, Plus, RotateCcw, SlidersHorizontal, TerminalSquare, Trash2, X } from "lucide-react";
+import { CalendarClock, Check, Clock, Coins, Copy, Eye, EyeOff, KeyRound, Plus, RotateCcw, ShieldCheck, SlidersHorizontal, TerminalSquare, Trash2, X } from "lucide-react";
 
 import { AppShell } from "@/components/AppShell";
 import {
@@ -12,11 +12,13 @@ import {
   grantTenantQuota,
   listAPIKeys,
   listLedgerEntries,
+  listModelsCatalog,
   listTenants,
   listUsageLogs,
   revealAPIKey,
   rotateAPIKey,
   setSavedPlaygroundKey,
+  testAPIKeyAccess,
   updateAPIKey,
   updateTenant,
 } from "@/lib/api";
@@ -29,12 +31,152 @@ import {
   formatTime,
   formatUSD,
 } from "@/lib/format";
-import type { APIKey, QuotaLedgerEntry, Tenant, UsageLog } from "@/lib/types";
+import type { APIKey, APIKeyAccessCheckResult, QuotaLedgerEntry, Tenant, UsageLog } from "@/lib/types";
 
 function budgetPeriodLabel(period: string | undefined): string {
   if (period === "daily") return "每日重置";
   if (period === "monthly") return "每月重置";
   return "未启用上限";
+}
+
+function toDatetimeLocalValue(iso?: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function addDaysLocal(days: number): string {
+  const d = new Date(Date.now() + days * 86400_000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function mergeAllowedModels(selected: string[], customText: string): string[] {
+  const out = new Set<string>(selected.map((s) => s.trim()).filter(Boolean));
+  for (const part of customText.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed) out.add(trimmed);
+  }
+  return Array.from(out);
+}
+
+interface KeyScopeAndExpiryProps {
+  catalogModels: string[];
+  selectedModels: string[];
+  onChangeSelectedModels: (next: string[]) => void;
+  customModelsText: string;
+  onChangeCustomModelsText: (next: string) => void;
+  expiresLocal: string;
+  onChangeExpiresLocal: (next: string) => void;
+  inputCls: string;
+}
+
+function KeyScopeAndExpiryFields({
+  catalogModels,
+  selectedModels,
+  onChangeSelectedModels,
+  customModelsText,
+  onChangeCustomModelsText,
+  expiresLocal,
+  onChangeExpiresLocal,
+  inputCls,
+}: KeyScopeAndExpiryProps) {
+  const allChipModels = Array.from(new Set([...catalogModels, ...selectedModels]));
+  const toggleModel = (m: string) => {
+    onChangeSelectedModels(
+      selectedModels.includes(m) ? selectedModels.filter((x) => x !== m) : [...selectedModels, m],
+    );
+  };
+
+  return (
+    <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-[#090d16]">
+      <div>
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <span className="font-medium text-slate-700 dark:text-slate-200">
+            模型访问白名单（{selectedModels.length === 0 && !customModelsText.trim() ? "当前不限制全部模型" : `已限 ${selectedModels.length} 个模型`}）
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              onChangeSelectedModels([]);
+              onChangeCustomModelsText("");
+            }}
+            className={`rounded border px-2 py-0.5 text-[10px] font-medium ${
+              selectedModels.length === 0 && !customModelsText.trim()
+                ? "border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+                : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+            }`}
+          >
+            不限制（全部已上线模型）
+          </button>
+        </div>
+
+        {allChipModels.length > 0 && (
+          <div className="mb-2 flex max-h-28 flex-wrap gap-1 overflow-y-auto py-0.5">
+            {allChipModels.map((m) => {
+              const active = selectedModels.includes(m);
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => toggleModel(m)}
+                  className={`rounded border px-2 py-0.5 font-mono text-[10px] transition ${
+                    active
+                      ? "border-indigo-500 bg-indigo-600 text-white"
+                      : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                  }`}
+                >
+                  {m}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <input
+          value={customModelsText}
+          onChange={(e) => onChangeCustomModelsText(e.target.value)}
+          placeholder="附加手动模型 ID（英文逗号分隔，如 custom-llm-v1）"
+          className={`${inputCls} font-mono`}
+        />
+      </div>
+
+      <div>
+        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+          <span className="font-medium text-slate-700 dark:text-slate-200">密钥有效期（Expires At）</span>
+          <div className="flex flex-wrap gap-1">
+            {[
+              { label: "永不过期", days: 0 },
+              { label: "7天", days: 7 },
+              { label: "30天", days: 30 },
+              { label: "90天", days: 90 },
+            ].map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                onClick={() => onChangeExpiresLocal(preset.days === 0 ? "" : addDaysLocal(preset.days))}
+                className={`rounded border px-2 py-0.5 text-[10px] font-medium ${
+                  (preset.days === 0 && !expiresLocal) || false
+                    ? "border-indigo-500 bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200"
+                    : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                }`}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <input
+          type="datetime-local"
+          value={expiresLocal}
+          onChange={(e) => onChangeExpiresLocal(e.target.value)}
+          className={inputCls}
+        />
+      </div>
+    </div>
+  );
 }
 
 export default function TenantsPage() {
@@ -83,8 +225,11 @@ export default function TenantsPage() {
   const [keyCap, setKeyCap] = useState(-1);
   const [keyBudgetPeriod, setKeyBudgetPeriod] = useState<"none" | "daily" | "monthly">("none");
   const [keyBudgetUSD, setKeyBudgetUSD] = useState(2);
+  const [keyAllowedModels, setKeyAllowedModels] = useState<string[]>([]);
+  const [keyCustomModels, setKeyCustomModels] = useState("");
+  const [keyExpiresLocal, setKeyExpiresLocal] = useState("");
 
-  // Edit API key budget/limits modal
+  // Edit API key budget/limits/permissions modal
   const [editingKey, setEditingKey] = useState<APIKey | null>(null);
   const [editKeyPeriod, setEditKeyPeriod] = useState<"none" | "daily" | "monthly">("none");
   const [editKeyBudgetUSD, setEditKeyBudgetUSD] = useState(0);
@@ -92,6 +237,14 @@ export default function TenantsPage() {
   const [editKeyRPM, setEditKeyRPM] = useState(120);
   const [editKeyTPM, setEditKeyTPM] = useState(100000);
   const [editKeyInf, setEditKeyInf] = useState(20);
+  const [editKeyAllowedModels, setEditKeyAllowedModels] = useState<string[]>([]);
+  const [editKeyCustomModels, setEditKeyCustomModels] = useState("");
+  const [editKeyExpiresLocal, setEditKeyExpiresLocal] = useState("");
+
+  // Catalog models & API key live access check
+  const [catalogModels, setCatalogModels] = useState<string[]>([]);
+  const [accessCheckingId, setAccessCheckingId] = useState<number | null>(null);
+  const [accessCheckResult, setAccessCheckResult] = useState<APIKeyAccessCheckResult | null>(null);
 
   const loadAll = useCallback(async () => {
     try {
@@ -102,14 +255,16 @@ export default function TenantsPage() {
       if (activeId !== selectedTenantId) {
         setSelectedTenantId(activeId);
       }
-      const [ks, ld, lg] = await Promise.all([
+      const [ks, ld, lg, cat] = await Promise.all([
         listAPIKeys(activeId),
         listLedgerEntries(activeId, 30),
         listUsageLogs({ tenantId: activeId, limit: 30 }),
+        listModelsCatalog(),
       ]);
       setKeys(ks);
       setLedger(ld);
       setLogs(lg);
+      setCatalogModels(Array.from(new Set((cat.items || []).map((m) => m.model))));
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载租户配额账本失败");
@@ -150,6 +305,9 @@ export default function TenantsPage() {
     setEditKeyRPM(k.rpm_limit);
     setEditKeyTPM(k.tpm_limit);
     setEditKeyInf(k.max_inflight);
+    setEditKeyAllowedModels(k.allowed_models || []);
+    setEditKeyCustomModels("");
+    setEditKeyExpiresLocal(toDatetimeLocalValue(k.expires_at));
   };
 
   const handleCreateTenant = async (e: React.FormEvent) => {
@@ -211,10 +369,13 @@ export default function TenantsPage() {
     e.preventDefault();
     if (!activeTenant) return;
     try {
+      const allowedModels = mergeAllowedModels(keyAllowedModels, keyCustomModels);
       const res = await createAPIKey({
         tenant_id: activeTenant.id,
         name: keyName,
         quota_limit: Number(keyCap),
+        allowed_models: allowedModels,
+        ...(keyExpiresLocal ? { expires_at: new Date(keyExpiresLocal).toISOString() } : {}),
         rpm_limit: Number(keyRPM),
         tpm_limit: Number(keyTPM),
         max_inflight: Number(keyMaxInf),
@@ -227,6 +388,9 @@ export default function TenantsPage() {
       setSavedPlaygroundKey(res.raw_key);
       setShowNewKey(false);
       setKeyBudgetPeriod("none");
+      setKeyAllowedModels([]);
+      setKeyCustomModels("");
+      setKeyExpiresLocal("");
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "签发 API 密钥失败");
@@ -327,6 +491,7 @@ export default function TenantsPage() {
     e.preventDefault();
     if (!editingKey) return;
     try {
+      const allowedModels = mergeAllowedModels(editKeyAllowedModels, editKeyCustomModels);
       await updateAPIKey(editingKey.id, {
         quota_limit: Number(editKeyCap),
         rpm_limit: Number(editKeyRPM),
@@ -335,11 +500,28 @@ export default function TenantsPage() {
         budget_period: editKeyPeriod,
         budget_limit_quota:
           editKeyPeriod === "none" ? 0 : Math.max(0, Math.round(editKeyBudgetUSD * MICRO_QUOTA_PER_USD)),
+        allowed_models: allowedModels,
+        ...(editKeyExpiresLocal
+          ? { expires_at: new Date(editKeyExpiresLocal).toISOString() }
+          : { clear_expires_at: true }),
       });
       setEditingKey(null);
       await loadAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "更新密钥预算配置失败");
+      setError(err instanceof Error ? err.message : "更新密钥预算与权限配置失败");
+    }
+  };
+
+  const handleTestKeyAccess = async (k: APIKey) => {
+    setError("");
+    setAccessCheckingId(k.id);
+    try {
+      const res = await testAPIKeyAccess(k.id);
+      setAccessCheckResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "密钥权限探测失败");
+    } finally {
+      setAccessCheckingId(null);
     }
   };
 
@@ -600,6 +782,8 @@ export default function TenantsPage() {
                     const kbEnabled = (k.budget_period === "daily" || k.budget_period === "monthly") && k.budget_limit_quota > 0;
                     const kbUsed = (k.runtime_budget_used ?? k.budget_used_quota ?? 0) + (k.runtime_budget_frozen ?? 0);
                     const kbPct = kbEnabled ? Math.min(100, (kbUsed / k.budget_limit_quota) * 100) : 0;
+                    const isExpired = Boolean(k.expires_at && new Date(k.expires_at).getTime() <= Date.now());
+                    const whitelist = k.allowed_models || [];
                     return (
                       <tr key={k.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
                         <td className="px-4 py-2.5">
@@ -618,6 +802,35 @@ export default function TenantsPage() {
                               )}
                             </div>
                           )}
+                          <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px]">
+                            {whitelist.length === 0 ? (
+                              <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.2 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                                全部模型
+                              </span>
+                            ) : (
+                              <span
+                                title={whitelist.join(", ")}
+                                className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.2 font-mono text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300"
+                              >
+                                限 {whitelist.length} 模型: {whitelist.slice(0, 2).join(", ")}
+                                {whitelist.length > 2 ? ` +${whitelist.length - 2}` : ""}
+                              </span>
+                            )}
+                            {k.expires_at ? (
+                              <span
+                                className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.2 ${
+                                  isExpired
+                                    ? "border border-rose-200 bg-rose-50 font-medium text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300"
+                                    : "border border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300"
+                                }`}
+                              >
+                                <Clock className="h-2.5 w-2.5" />
+                                {isExpired ? "已过期" : `至 ${formatDateTime(k.expires_at)}`}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400 dark:text-slate-500">永不过期</span>
+                            )}
+                          </div>
                         </td>
                         <td className="px-4 py-2.5">
                           <span
@@ -705,11 +918,21 @@ export default function TenantsPage() {
                             </button>
                             <button
                               type="button"
+                              disabled={accessCheckingId === k.id}
+                              onClick={() => void handleTestKeyAccess(k)}
+                              title="实时模拟检测该密钥对当前模型目录的放行权限与有效期状态"
+                              className="inline-flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/25"
+                            >
+                              <ShieldCheck className="h-3 w-3" />
+                              {accessCheckingId === k.id ? "验权中" : "验权"}
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => openEditKeyModal(k)}
                               className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/30 dark:bg-transparent dark:text-indigo-300 dark:hover:bg-indigo-500/15"
                             >
                               <SlidersHorizontal className="h-3 w-3" />
-                              预算
+                              权限/预算
                             </button>
                             <button
                               type="button"
@@ -1089,6 +1312,16 @@ export default function TenantsPage() {
                   />
                 </div>
               </div>
+              <KeyScopeAndExpiryFields
+                catalogModels={catalogModels}
+                selectedModels={keyAllowedModels}
+                onChangeSelectedModels={setKeyAllowedModels}
+                customModelsText={keyCustomModels}
+                onChangeCustomModelsText={setKeyCustomModels}
+                expiresLocal={keyExpiresLocal}
+                onChangeExpiresLocal={setKeyExpiresLocal}
+                inputCls={inputCls}
+              />
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -1106,12 +1339,12 @@ export default function TenantsPage() {
         </div>
       )}
 
-      {/* Edit API Key Budget & Limits Modal */}
+      {/* Edit API Key Budget, Whitelist & Expiry Modal */}
       {editingKey && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 px-4 backdrop-blur-xs dark:bg-black/70">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-[#0f1624]">
+          <div className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-[#0f1624]">
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-slate-900 dark:text-white">编辑密钥「{editingKey.name}」预算与限流</h2>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">编辑密钥「{editingKey.name}」权限与预算</h2>
               <button type="button" onClick={() => setEditingKey(null)} className="text-slate-400 hover:text-slate-700 dark:hover:text-white">
                 <X className="h-5 w-5" />
               </button>
@@ -1160,6 +1393,16 @@ export default function TenantsPage() {
                   <input type="number" value={editKeyInf} onChange={(e) => setEditKeyInf(Number(e.target.value))} className={inputCls} />
                 </div>
               </div>
+              <KeyScopeAndExpiryFields
+                catalogModels={catalogModels}
+                selectedModels={editKeyAllowedModels}
+                onChangeSelectedModels={setEditKeyAllowedModels}
+                customModelsText={editKeyCustomModels}
+                onChangeCustomModelsText={setEditKeyCustomModels}
+                expiresLocal={editKeyExpiresLocal}
+                onChangeExpiresLocal={setEditKeyExpiresLocal}
+                inputCls={inputCls}
+              />
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -1173,6 +1416,111 @@ export default function TenantsPage() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* API Key Live Access Check Result Modal */}
+      {accessCheckResult && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 px-4 backdrop-blur-xs dark:bg-black/70">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-[#0f1624]">
+            <div className="mb-4 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className={`h-5 w-5 ${accessCheckResult.active ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"}`} />
+                <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                  密钥实时验权：「{accessCheckResult.name}」
+                </h2>
+              </div>
+              <button type="button" onClick={() => setAccessCheckResult(null)} className="text-slate-400 hover:text-slate-700 dark:hover:text-white">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div
+                className={`rounded-xl border px-3.5 py-2.5 ${
+                  accessCheckResult.active
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-950/30 dark:text-emerald-200"
+                    : "border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-500/30 dark:bg-rose-950/30 dark:text-rose-200"
+                }`}
+              >
+                <div className="font-semibold">{accessCheckResult.active ? "验证通过 · 允许路由" : "访问受阻"}</div>
+                <div className="mt-1">{accessCheckResult.message}</div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-[#090d16]">
+                <div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">所属分组</div>
+                  <div className="mt-0.5 font-mono font-semibold text-slate-900 dark:text-white">{accessCheckResult.tier_group}</div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">有效期状态</div>
+                  <div className="mt-0.5 font-semibold text-slate-900 dark:text-white">
+                    {accessCheckResult.expired
+                      ? "已过期"
+                      : accessCheckResult.expires_at
+                        ? formatDateTime(accessCheckResult.expires_at)
+                        : "永不过期"}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">白名单模式</div>
+                  <div className="mt-0.5 font-semibold text-slate-900 dark:text-white">
+                    {accessCheckResult.allowed_models && accessCheckResult.allowed_models.length > 0
+                      ? `限 ${accessCheckResult.allowed_models.length} 模型`
+                      : "不限全通"}
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-1.5 font-medium text-slate-700 dark:text-slate-300">
+                  实际可调用在线模型 ({accessCheckResult.accessible_models.length})
+                </div>
+                {accessCheckResult.accessible_models.length === 0 ? (
+                  <p className="text-slate-400 dark:text-slate-500">当前无放行模型</p>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {accessCheckResult.accessible_models.map((m) => (
+                      <span
+                        key={m}
+                        className="rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[11px] text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+                      >
+                        {m}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {accessCheckResult.blocked_models.length > 0 && (
+                <div>
+                  <div className="mb-1.5 font-medium text-slate-700 dark:text-slate-300">
+                    被白名单拦截的分组模型 ({accessCheckResult.blocked_models.length})
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {accessCheckResult.blocked_models.map((m) => (
+                      <span
+                        key={m}
+                        className="rounded border border-rose-200 bg-rose-50 px-2 py-0.5 font-mono text-[11px] text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300"
+                      >
+                        {m}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end pt-2">
+                <button
+                  type="button"
+                  onClick={() => setAccessCheckResult(null)}
+                  className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-500"
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

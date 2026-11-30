@@ -14,6 +14,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  KeySquare,
   Layers,
   Pause,
   Play,
@@ -33,6 +34,7 @@ import {
   fetchChannelModels,
   listChannelRuntimeStats,
   listChannels,
+  listCredentials,
   listModelPricings,
   resetChannelBreaker,
   revealChannelKey,
@@ -48,6 +50,7 @@ import type {
   ChannelRuntimeStat,
   ChannelTestResult,
   ModelPricing,
+  ProviderCredential,
 } from "@/lib/types";
 import {
   getVendorMeta,
@@ -65,6 +68,8 @@ interface MappingRow {
 interface ChannelModalState {
   open: boolean;
   editingId: number | null;
+  keySource: "credential" | "inline";
+  credentialId: number;
   name: string;
   vendor: string;
   region: string;
@@ -83,6 +88,8 @@ interface ChannelModalState {
 const EMPTY_MODAL: ChannelModalState = {
   open: false,
   editingId: null,
+  keySource: "inline",
+  credentialId: 0,
   name: "",
   vendor: "openai",
   region: "",
@@ -137,6 +144,7 @@ export default function ChannelsPage() {
   const [activeTab, setActiveTab] = useState<"channels" | "pricings">("channels");
   const [vendorFilter, setVendorFilter] = useState<string>("all");
   const [channels, setChannels] = useState<Channel[]>([]);
+  const [credentials, setCredentials] = useState<ProviderCredential[]>([]);
   const [statsMap, setStatsMap] = useState<Record<number, ChannelRuntimeStat>>({});
   const [pricings, setPricings] = useState<ModelPricing[]>([]);
   const [autoPoll, setAutoPoll] = useState(true);
@@ -156,16 +164,18 @@ export default function ChannelsPage() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [chs, rt, prs] = await Promise.all([
+      const [chs, rt, prs, creds] = await Promise.all([
         listChannels(),
         listChannelRuntimeStats(),
         listModelPricings(),
+        listCredentials(),
       ]);
       setChannels(chs);
       const map: Record<number, ChannelRuntimeStat> = {};
       for (const s of rt) map[s.channel_id] = s;
       setStatsMap(map);
       setPricings(prs);
+      setCredentials(creds);
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载渠道与计费数据失败");
@@ -179,15 +189,36 @@ export default function ChannelsPage() {
     return () => clearInterval(timer);
   }, [loadAll, autoPoll]);
 
+  const applyCredentialSelection = (credId: number) => {
+    const cred = credentials.find((c) => c.id === credId);
+    if (!cred) {
+      setModal((prev) => ({ ...prev, credentialId: credId }));
+      return;
+    }
+    setModal((prev) => ({
+      ...prev,
+      credentialId: credId,
+      vendor: normalizeVendorKey(cred.vendor, cred.provider_type),
+      provider_type: cred.provider_type,
+      region: cred.region || "",
+      api_version: cred.api_version || "",
+      base_url: cred.base_url,
+    }));
+  };
+
   const applyVendorPreset = (preset: VendorPreset) => {
     setModal((prev) => ({
       ...prev,
       name: prev.editingId ? prev.name : preset.nameTemplate,
-      vendor: preset.vendor,
-      region: preset.region,
-      api_version: preset.api_version,
-      provider_type: preset.provider_type,
-      base_url: prev.editingId ? prev.base_url : preset.base_url,
+      ...(prev.keySource === "inline"
+        ? {
+            vendor: preset.vendor,
+            region: preset.region,
+            api_version: preset.api_version,
+            provider_type: preset.provider_type,
+            base_url: prev.editingId ? prev.base_url : preset.base_url,
+          }
+        : {}),
       modelsText: preset.models.join(", "),
       mappingRows: mapRecordToRows(preset.model_mapping),
       priority: preset.priority,
@@ -209,15 +240,22 @@ export default function ChannelsPage() {
         .filter(Boolean);
       const modelMapping = rowsToMapRecord(modal.mappingRows);
 
+      if (modal.keySource === "credential" && !modal.credentialId) {
+        setError("请选择外部凭证库中的一条云厂商凭证，或切换到渠道独立内联密钥");
+        setSaving(false);
+        return;
+      }
+
       if (modal.editingId === null) {
         await createChannel({
+          ...(modal.keySource === "credential" ? { credential_id: modal.credentialId } : {}),
           name: modal.name,
           vendor: modal.vendor,
           region: modal.region.trim(),
           api_version: modal.api_version.trim(),
           provider_type: modal.provider_type,
           base_url: modal.base_url.trim(),
-          api_key: modal.api_key || "sk-mock",
+          api_key: modal.keySource === "credential" ? "" : modal.api_key || "sk-mock",
           models,
           model_mapping: modelMapping,
           tier_groups: tierGroups,
@@ -226,13 +264,16 @@ export default function ChannelsPage() {
         });
       } else {
         await updateChannel(modal.editingId, {
+          credential_id: modal.keySource === "credential" ? modal.credentialId : 0,
           name: modal.name,
           vendor: modal.vendor,
           region: modal.region.trim(),
           api_version: modal.api_version.trim(),
           provider_type: modal.provider_type,
           base_url: modal.base_url.trim(),
-          ...(modal.apiKeyTouched && modal.api_key.trim() ? { api_key: modal.api_key.trim() } : {}),
+          ...(modal.keySource === "inline" && modal.apiKeyTouched && modal.api_key.trim()
+            ? { api_key: modal.api_key.trim() }
+            : {}),
           models,
           model_mapping: modelMapping,
           tier_groups: tierGroups,
@@ -455,7 +496,26 @@ export default function ChannelsPage() {
             {activeTab === "channels" ? (
               <button
                 type="button"
-                onClick={() => setModal({ ...EMPTY_MODAL, open: true })}
+                onClick={() => {
+                  const firstCred = credentials[0];
+                  setModalShowKey(false);
+                  setModalKeyCopied(false);
+                  setModal({
+                    ...EMPTY_MODAL,
+                    open: true,
+                    keySource: firstCred ? "credential" : "inline",
+                    credentialId: firstCred ? firstCred.id : 0,
+                    ...(firstCred
+                      ? {
+                          vendor: normalizeVendorKey(firstCred.vendor, firstCred.provider_type),
+                          provider_type: firstCred.provider_type,
+                          region: firstCred.region || "",
+                          api_version: firstCred.api_version || "",
+                          base_url: firstCred.base_url,
+                        }
+                      : {}),
+                  });
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-500"
               >
                 <Plus className="h-4 w-4" />
@@ -626,6 +686,20 @@ export default function ChannelsPage() {
                                   v={ch.api_version}
                                 </span>
                               )}
+                              {ch.credential_id && ch.credential_name && (
+                                <Link
+                                  href="/credentials"
+                                  className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.2 text-[10px] font-medium normal-case tracking-normal text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300"
+                                >
+                                  <KeySquare className="h-2.5 w-2.5" />
+                                  外部凭证: {ch.credential_name}
+                                </Link>
+                              )}
+                              {ch.extra_headers && Object.keys(ch.extra_headers).length > 0 && (
+                                <span className="rounded bg-slate-100 px-1.5 py-0.2 font-mono text-[10px] normal-case tracking-normal text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                                  +{Object.keys(ch.extra_headers).length} Headers
+                                </span>
+                              )}
                             </div>
                           </td>
                           <td className="max-w-md px-4 py-3 align-top">
@@ -737,6 +811,8 @@ export default function ChannelsPage() {
                                   setModal({
                                     open: true,
                                     editingId: ch.id,
+                                    keySource: ch.credential_id ? "credential" : "inline",
+                                    credentialId: ch.credential_id || credentials[0]?.id || 0,
                                     name: ch.name,
                                     vendor: normalizeVendorKey(ch.vendor, ch.provider_type),
                                     region: ch.region || "",
@@ -993,39 +1069,116 @@ export default function ChannelsPage() {
                 />
               </div>
 
-              <div>
-                <div className="mb-1 flex items-center justify-between">
-                  <label className="font-medium text-slate-700 dark:text-slate-300">
-                    上游访问密钥 {modal.editingId ? "（留空则保持原加密密钥不变）" : "（AES-256-GCM 落库加密）"}
-                  </label>
-                  <div className="flex items-center gap-2">
+              {/* Stage 9A: Credential Vault Reference vs Inline Key */}
+              <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-3 dark:border-indigo-500/30 dark:bg-indigo-950/20">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-slate-800 dark:text-slate-100">外部访问密钥来源</span>
+                  <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      disabled={modalKeyLoading}
-                      onClick={() => void handleModalRevealOrCopy(false)}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                      onClick={() => {
+                        const firstCredId = modal.credentialId || credentials[0]?.id || 0;
+                        setModal((prev) => ({ ...prev, keySource: "credential", credentialId: firstCredId }));
+                        if (firstCredId) applyCredentialSelection(firstCredId);
+                      }}
+                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                        modal.keySource === "credential"
+                          ? "border-indigo-600 bg-indigo-600 text-white"
+                          : "border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-300"
+                      }`}
                     >
-                      {modalShowKey ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
-                      {modalKeyLoading ? "解密中..." : modalShowKey ? "隐藏密钥" : "显示原密钥"}
+                      引用外部凭证库
                     </button>
                     <button
                       type="button"
-                      disabled={modalKeyLoading}
-                      onClick={() => void handleModalRevealOrCopy(true)}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 hover:underline dark:text-emerald-400"
+                      onClick={() => setModal((prev) => ({ ...prev, keySource: "inline" }))}
+                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                        modal.keySource === "inline"
+                          ? "border-indigo-600 bg-indigo-600 text-white"
+                          : "border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-300"
+                      }`}
                     >
-                      {modalKeyCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                      {modalKeyCopied ? "已复制" : "复制密钥"}
+                      渠道独立内联密钥
                     </button>
                   </div>
                 </div>
-                <input
-                  type={modalShowKey ? "text" : "password"}
-                  value={modal.api_key}
-                  onChange={(e) => setModal({ ...modal, api_key: e.target.value, apiKeyTouched: true })}
-                  placeholder={modal.provider_type === "azure_openai" ? "Azure api-key（演示可留空或填 sk-azure）" : "sk-..."}
-                  className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 font-mono text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-100"
-                />
+
+                {modal.keySource === "credential" ? (
+                  credentials.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-slate-300 bg-white p-2.5 text-[11px] text-slate-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-400">
+                      外部凭证库暂无记录，请{" "}
+                      <Link href="/credentials" className="font-medium text-indigo-600 underline dark:text-indigo-400">
+                        前往外部凭证库新建
+                      </Link>{" "}
+                      或切换为「渠道独立内联密钥」。
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <select
+                        value={modal.credentialId}
+                        onChange={(e) => applyCredentialSelection(Number(e.target.value))}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-100"
+                      >
+                        {credentials.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            #{c.id} · {c.name} [{getVendorMeta(c.vendor, c.provider_type).label}] · {c.key_masked || "未设Key"}
+                          </option>
+                        ))}
+                      </select>
+                      {(() => {
+                        const sel = credentials.find((c) => c.id === modal.credentialId);
+                        if (!sel) return null;
+                        const headerCount = Object.keys(sel.extra_headers || {}).length;
+                        return (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-600 dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-300">
+                            <span>
+                              托管密钥：<code className="font-mono text-slate-800 dark:text-slate-100">{sel.key_masked || "未设置"}</code>
+                              {headerCount > 0 ? ` · 附带 ${headerCount} 个自定义请求头` : ""}
+                            </span>
+                            <Link href="/credentials" className="font-medium text-indigo-600 hover:underline dark:text-indigo-400">
+                              管理凭证密钥 →
+                            </Link>
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  )
+                ) : (
+                  <div>
+                    <div className="mb-1 flex items-center justify-between">
+                      <label className="font-medium text-slate-700 dark:text-slate-300">
+                        上游访问密钥 {modal.editingId ? "（留空则保持原加密密钥不变）" : "（AES-256-GCM 落库加密）"}
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={modalKeyLoading}
+                          onClick={() => void handleModalRevealOrCopy(false)}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                        >
+                          {modalShowKey ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                          {modalKeyLoading ? "解密中..." : modalShowKey ? "隐藏密钥" : "显示原密钥"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={modalKeyLoading}
+                          onClick={() => void handleModalRevealOrCopy(true)}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 hover:underline dark:text-emerald-400"
+                        >
+                          {modalKeyCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                          {modalKeyCopied ? "已复制" : "复制密钥"}
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type={modalShowKey ? "text" : "password"}
+                      value={modal.api_key}
+                      onChange={(e) => setModal({ ...modal, api_key: e.target.value, apiKeyTouched: true })}
+                      placeholder={modal.provider_type === "azure_openai" ? "Azure api-key（演示可留空或填 sk-azure）" : "sk-..."}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-100"
+                    />
+                  </div>
+                )}
               </div>
 
               <div>

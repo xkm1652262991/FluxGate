@@ -20,6 +20,7 @@ type Store struct {
 
 	nextTenantID  uint64
 	nextKeyID     uint64
+	nextCredID    uint64
 	nextChannelID uint64
 	nextAbilityID uint64
 	nextLedgerID     uint64
@@ -31,6 +32,7 @@ type Store struct {
 	tenants     map[uint64]*domain.Tenant
 	apiKeys     map[uint64]*domain.APIKey
 	keyHashes   map[string]uint64
+	credentials map[uint64]*domain.ProviderCredential
 	channels    map[uint64]*domain.Channel
 	abilities   []domain.ChannelAbility
 	ledger      []domain.QuotaLedgerEntry
@@ -49,6 +51,7 @@ func NewStore() *Store {
 	s := &Store{
 		nextTenantID:     2,
 		nextKeyID:        1,
+		nextCredID:       1,
 		nextChannelID:    1,
 		nextAbilityID:    1,
 		nextLedgerID:     2,
@@ -59,6 +62,7 @@ func NewStore() *Store {
 		tenants:          make(map[uint64]*domain.Tenant),
 		apiKeys:          make(map[uint64]*domain.APIKey),
 		keyHashes:        make(map[string]uint64),
+		credentials:      make(map[uint64]*domain.ProviderCredential),
 		channels:         make(map[uint64]*domain.Channel),
 		pricings:         make(map[string]*domain.ModelPricing),
 		alertRules:       make(map[uint64]*domain.AlertRule),
@@ -156,6 +160,12 @@ func cloneChannel(ch *domain.Channel) *domain.Channel {
 		cp.ModelMapping = make(map[string]string, len(ch.ModelMapping))
 		for k, v := range ch.ModelMapping {
 			cp.ModelMapping[k] = v
+		}
+	}
+	if ch.ExtraHeaders != nil {
+		cp.ExtraHeaders = make(map[string]string, len(ch.ExtraHeaders))
+		for k, v := range ch.ExtraHeaders {
+			cp.ExtraHeaders[k] = v
 		}
 	}
 	return &cp
@@ -329,6 +339,7 @@ func (s *Store) getAPIKeyByIDLocked(id uint64) (*domain.APIKey, bool) {
 
 type tenantRepoView struct{ s *Store }
 type apiKeyRepoView struct{ s *Store }
+type credentialRepoView struct{ s *Store }
 type channelRepoView struct{ s *Store }
 type ledgerRepoView struct{ s *Store }
 type pricingRepoView struct{ s *Store }
@@ -339,6 +350,9 @@ func (s *Store) TenantRepo() domain.TenantRepo { return tenantRepoView{s: s} }
 
 // APIKeyRepo returns the APIKeyRepo view over Store.
 func (s *Store) APIKeyRepo() domain.APIKeyRepo { return apiKeyRepoView{s: s} }
+
+// CredentialRepo returns the CredentialRepo view over Store.
+func (s *Store) CredentialRepo() domain.CredentialRepo { return credentialRepoView{s: s} }
 
 // ChannelRepo returns the ChannelRepo view over Store.
 func (s *Store) ChannelRepo() domain.ChannelRepo { return channelRepoView{s: s} }
@@ -491,6 +505,8 @@ func (v apiKeyRepoView) Update(_ context.Context, k *domain.APIKey) error {
 	if k.ExpiresAt != nil {
 		exp := *k.ExpiresAt
 		cur.ExpiresAt = &exp
+	} else {
+		cur.ExpiresAt = nil
 	}
 	cur.UpdatedAt = time.Now().UTC()
 	*k = *cloneAPIKey(cur)
@@ -555,7 +571,7 @@ func (v channelRepoView) GetByID(_ context.Context, id uint64) (*domain.Channel,
 	if !ok {
 		return nil, nil
 	}
-	return cloneChannel(ch), nil
+	return v.s.hydrateChannelLocked(ch), nil
 }
 
 func (v channelRepoView) List(_ context.Context) ([]domain.Channel, error) {
@@ -563,7 +579,7 @@ func (v channelRepoView) List(_ context.Context) ([]domain.Channel, error) {
 	defer v.s.mu.RUnlock()
 	out := make([]domain.Channel, 0, len(v.s.channels))
 	for _, ch := range v.s.channels {
-		out = append(out, *cloneChannel(ch))
+		out = append(out, *v.s.hydrateChannelLocked(ch))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Priority != out[j].Priority {
@@ -607,7 +623,7 @@ func (v channelRepoView) Create(_ context.Context, ch *domain.Channel) error {
 	cp.UpdatedAt = now
 	v.s.channels[cp.ID] = cp
 	v.s.rebuildAbilitiesLocked()
-	*ch = *cloneChannel(cp)
+	*ch = *v.s.hydrateChannelLocked(cp)
 	return nil
 }
 
@@ -621,6 +637,7 @@ func (v channelRepoView) Update(_ context.Context, ch *domain.Channel) error {
 	if ch.Name != "" {
 		cur.Name = ch.Name
 	}
+	cur.CredentialID = ch.CredentialID
 	if ch.ProviderType != "" {
 		cur.ProviderType = ch.ProviderType
 	}
@@ -659,7 +676,7 @@ func (v channelRepoView) Update(_ context.Context, ch *domain.Channel) error {
 	cur.TripReason = ch.TripReason
 	cur.UpdatedAt = time.Now().UTC()
 	v.s.rebuildAbilitiesLocked()
-	*ch = *cloneChannel(cur)
+	*ch = *v.s.hydrateChannelLocked(cur)
 	return nil
 }
 

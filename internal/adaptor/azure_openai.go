@@ -94,10 +94,18 @@ func BuildUpstreamURL(ch *domain.Channel, actualModel, endpointSuffix string) st
 	return NormalizeBaseURL(ch.BaseURL, endpointSuffix) + endpointSuffix
 }
 
-// ApplyUpstreamAuth sets vendor-appropriate authentication headers on an outgoing upstream HTTP request.
+// ApplyUpstreamAuth sets vendor-appropriate authentication headers and custom headers on an outgoing upstream HTTP request.
 func ApplyUpstreamAuth(req *http.Request, ch *domain.Channel, plainAPIKey string) {
 	if req == nil || ch == nil {
 		return
+	}
+	for k, v := range ch.ExtraHeaders {
+		hk := strings.TrimSpace(k)
+		hv := strings.TrimSpace(v)
+		if hk == "" || hv == "" || strings.EqualFold(hk, "Host") || strings.EqualFold(hk, "Content-Length") {
+			continue
+		}
+		req.Header.Set(hk, hv)
 	}
 	key := strings.TrimSpace(plainAPIKey)
 	switch strings.ToLower(strings.TrimSpace(ch.ProviderType)) {

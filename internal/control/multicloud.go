@@ -348,8 +348,17 @@ func (h *Handler) handleTestChannel(w http.ResponseWriter, r *http.Request) {
 	if client == nil {
 		client = &http.Client{Timeout: 12 * time.Second}
 	}
+	res := probeChannelConnectivity(ctx, client, ch, plainKey, actualModel)
+	writeJSON(w, http.StatusOK, res)
+}
 
-	var res domain.ChannelTestResult
+func probeChannelConnectivity(
+	ctx context.Context,
+	client *http.Client,
+	ch *domain.Channel,
+	plainKey string,
+	actualModel string,
+) domain.ChannelTestResult {
 	provider := strings.ToLower(strings.TrimSpace(ch.ProviderType))
 	switch provider {
 	case "anthropic":
@@ -359,7 +368,7 @@ func (h *Handler) handleTestChannel(w http.ResponseWriter, r *http.Request) {
 			"stream":     false,
 			"messages":   []map[string]string{{"role": "user", "content": "ping"}},
 		})
-		res = runUpstreamProbe(ctx, client, ch, plainKey, http.MethodPost, adaptor.BuildUpstreamURL(ch, actualModel, "/v1/messages"), payload, actualModel)
+		return runUpstreamProbe(ctx, client, ch, plainKey, http.MethodPost, adaptor.BuildUpstreamURL(ch, actualModel, "/v1/messages"), payload, actualModel)
 	case "azure_openai":
 		payload, _ := json.Marshal(map[string]any{
 			"model":      actualModel,
@@ -367,10 +376,10 @@ func (h *Handler) handleTestChannel(w http.ResponseWriter, r *http.Request) {
 			"stream":     false,
 			"messages":   []map[string]string{{"role": "user", "content": "ping"}},
 		})
-		res = runUpstreamProbe(ctx, client, ch, plainKey, http.MethodPost, adaptor.BuildUpstreamURL(ch, actualModel, "/v1/chat/completions"), payload, actualModel)
+		return runUpstreamProbe(ctx, client, ch, plainKey, http.MethodPost, adaptor.BuildUpstreamURL(ch, actualModel, "/v1/chat/completions"), payload, actualModel)
 	default:
 		modelsURL := adaptor.BuildUpstreamURL(ch, actualModel, "/v1/models")
-		res = runUpstreamProbe(ctx, client, ch, plainKey, http.MethodGet, modelsURL, nil, actualModel)
+		res := runUpstreamProbe(ctx, client, ch, plainKey, http.MethodGet, modelsURL, nil, actualModel)
 		if !res.Success && (res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusMethodNotAllowed) {
 			payload, _ := json.Marshal(map[string]any{
 				"model":      actualModel,
@@ -380,9 +389,8 @@ func (h *Handler) handleTestChannel(w http.ResponseWriter, r *http.Request) {
 			})
 			res = runUpstreamProbe(ctx, client, ch, plainKey, http.MethodPost, adaptor.BuildUpstreamURL(ch, actualModel, "/v1/chat/completions"), payload, actualModel)
 		}
+		return res
 	}
-
-	writeJSON(w, http.StatusOK, res)
 }
 
 func runUpstreamProbe(
@@ -612,18 +620,6 @@ func (h *Handler) handleFetchChannelModels(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-func maskSecret(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	r := []rune(trimmed)
-	if len(r) <= 8 {
-		return strings.Repeat("*", len(r))
-	}
-	return string(r[:4]) + "••••" + string(r[len(r)-4:])
-}
-
 func (h *Handler) handleRevealChannelKey(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseUint64Path(w, r, "id")
 	if !ok {
@@ -650,7 +646,7 @@ func (h *Handler) handleRevealChannelKey(w http.ResponseWriter, r *http.Request)
 		"channel_id":   ch.ID,
 		"channel_name": ch.Name,
 		"api_key":      plainKey,
-		"masked_key":   maskSecret(plainKey),
+		"masked_key":   domain.MaskSecret(plainKey),
 	})
 }
 
@@ -682,7 +678,7 @@ func (h *Handler) handleRevealAPIKey(w http.ResponseWriter, r *http.Request) {
 		"name":       k.Name,
 		"key_prefix": k.KeyPrefix,
 		"raw_key":    plainKey,
-		"masked_key": maskSecret(plainKey),
+		"masked_key": domain.MaskSecret(plainKey),
 	})
 }
 
