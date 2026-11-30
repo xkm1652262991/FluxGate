@@ -82,14 +82,33 @@
 
 ---
 
-## 4. 后续子阶段设计占位（Stage 7B & 7C）
+## 4. Stage 7B：全链路排障回放 + Prometheus 指标 + 内置主动告警中心
 
-### 4.1 Stage 7B：排障日志回放 + Prometheus + Webhook 告警（下一阶段）
-- `usage_logs` 扩展请求追踪快照（请求参数脱敏摘要、多渠道重试故障轨迹 `attempts_json`、上游错误片段 `error_detail`）；
-- `GET /metrics` 标准 Prometheus Exposition 文本端点；
-- `alert_rules` / `alert_events` 持久化表 + 后台定时/事件驱动告警引擎（冷却防重 + 飞书/钉钉/企微/通用 Webhook）+ `/logs` 与 `/alerts` 中文控制台页面。
+### 4.1 数据库扩展（Migration `004`）
+1. **`usage_logs` 扩展 5 个排障追踪字段**（见 [004_stage7b_observability_alerts.sql](file:///d:/antigravity-data/learn/FluxGate/migrations/004_stage7b_observability_alerts.sql)）：
+   - `endpoint`：请求入口路径（如 `/v1/chat/completions`、`/v1/embeddings`、`/v1/rerank`）；
+   - `error_detail`：上游原始错误信息或前置拦截原因（统一经 `domain.SanitizeTraceText` 打码屏蔽 `sk-` / `Bearer` 密钥后截断至 `480` Rune）；
+   - `request_summary` / `response_summary`：请求输入摘要与响应文本/工具/向量摘要（脱敏截断保存，拒绝整包大文本持久化拖垮 DB）；
+   - `attempts_json`：记录多渠道故障转移过程中的每一次尝试轨迹 `AttemptTrace`（`attempt`、`channel_id`、`provider`、`model`、`status_code`、`latency_ms`、`error`）。
+   - 同时对 `402`（额度/预算不足）、`429`（RPM/TPM/并发限流）、`403`（模型白名单拦截）写入 `CostQuota = 0, FinishStatus = "rejected"` 审计记录，**零改动财务流水**即可支持线上排障回看。
+2. **新增 `alert_rules` 与 `alert_events` 表**：支持开箱即用预置 3 条规则（渠道熔断、全局 5xx 异常率、租户额度/周期预算超 80%）。
 
-### 4.2 Stage 7C：原生 `/v1/messages` + 文生图 & 语音多模态端点（后续阶段）
+### 4.2 Prometheus 暴露契约（`GET /metrics`）
+无外部重量级依赖实现标准 Prometheus Exposition 文本格式（[metrics.go](file:///d:/antigravity-data/learn/FluxGate/internal/observability/metrics.go)）：
+- Counter：`fluxgate_requests_total{endpoint,model,status,finish_status}`、`fluxgate_tokens_total{direction,model}`、`fluxgate_cost_micro_quota_total{tenant_id,model}`、`fluxgate_failover_retries_total{model}`、`fluxgate_rejections_total{reason}`、`fluxgate_alerts_fired_total{rule_type,severity}`
+- Histogram：`fluxgate_ttft_milliseconds_bucket`、`fluxgate_request_duration_milliseconds_bucket`（`20ms` ~ `10000ms` 桶）
+- 实时采集 Gauge（抓取瞬间读取 `Balancer.RuntimeStats`）：`fluxgate_channel_inflight`、`fluxgate_channel_ewma_ttft_ms`、`fluxgate_channel_ewma_tpot_ms`、`fluxgate_channel_healthy`、`fluxgate_channel_breaker_state`
+
+### 4.3 告警引擎与 Webhook 协议（[engine.go](file:///d:/antigravity-data/learn/FluxGate/internal/alert/engine.go)）
+- 后台协程每 `15s` 执行 `EvaluateNow`，并支持 `POST /api/admin/alerts/evaluate` 手动立即巡检及 `POST /api/admin/alerts/rules/{id}/test` 连通性测试；
+- 通过 Redis `SETNX fg:alert:dedup:<key> EX <cooldown_sec>`（降级使用本地并发 Map）保证同一目标在冷却窗口内绝不重复刷屏；
+- 支持 **飞书 (`feishu`)、钉钉 (`dingtalk`)、企业微信 (`wecom`)、通用 JSON (`generic`)** 四种 Webhook 格式；控制台新增 **`/logs`** 与 **`/alerts`** 页面。
+
+---
+
+## 5. 后续子阶段设计占位（Stage 7C）
+
+### 5.1 Stage 7C：原生 `/v1/messages` + 文生图 & 语音多模态端点（下一阶段）
 - `POST /v1/messages`（兼容 `x-api-key`、`Authorization: Bearer`、Anthropic ↔ OpenAI 双向 SSE 状态机封装）；
 - `model_pricings` 扩展按张（Image）、按千字符（TTS）、按秒（STT）计价字段；
 - `POST /v1/images/generations`、`POST /v1/audio/speech`、`POST /v1/audio/transcriptions` 数据面与演练场测试台。

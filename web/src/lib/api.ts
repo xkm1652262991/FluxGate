@@ -1,5 +1,7 @@
 import type {
   APIKey,
+  AlertEvent,
+  AlertRule,
   Channel,
   ChannelRuntimeStat,
   ChatMessage,
@@ -262,14 +264,76 @@ export async function fetchMetricsOverview(hours = 24): Promise<MetricsOverview>
   return adminFetch<MetricsOverview>(`/api/admin/metrics/overview?hours=${hours}`);
 }
 
-export async function listUsageLogs(params: { tenantId?: number; channelId?: number; limit?: number } = {}): Promise<UsageLog[]> {
+export async function listUsageLogs(
+  params: {
+    tenantId?: number;
+    channelId?: number;
+    requestId?: string;
+    model?: string;
+    statusClass?: string;
+    limit?: number;
+  } = {},
+): Promise<UsageLog[]> {
   const q = new URLSearchParams();
   if (params.tenantId) q.set("tenant_id", String(params.tenantId));
   if (params.channelId) q.set("channel_id", String(params.channelId));
+  if (params.requestId?.trim()) q.set("request_id", params.requestId.trim());
+  if (params.model?.trim()) q.set("model", params.model.trim());
+  if (params.statusClass?.trim()) q.set("status_class", params.statusClass.trim());
   if (params.limit) q.set("limit", String(params.limit));
   const qs = q.toString();
   const res = await adminFetch<{ items: UsageLog[] }>(`/api/admin/logs${qs ? `?${qs}` : ""}`);
   return res.items || [];
+}
+
+export async function getUsageLog(requestId: string): Promise<UsageLog> {
+  return adminFetch<UsageLog>(`/api/admin/logs/${encodeURIComponent(requestId)}`);
+}
+
+export async function listAlertRules(): Promise<AlertRule[]> {
+  const res = await adminFetch<{ items: AlertRule[] }>("/api/admin/alerts/rules");
+  return res.items || [];
+}
+
+export async function saveAlertRule(payload: {
+  id?: number;
+  name: string;
+  rule_type: string;
+  threshold_value: number;
+  cooldown_sec: number;
+  webhook_type: string;
+  webhook_url: string;
+  enabled: boolean;
+}): Promise<AlertRule> {
+  return adminFetch<AlertRule>("/api/admin/alerts/rules", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteAlertRule(id: number): Promise<void> {
+  await adminFetch(`/api/admin/alerts/rules/${id}`, { method: "DELETE" });
+}
+
+export async function testAlertRule(id: number): Promise<AlertEvent> {
+  return adminFetch<AlertEvent>(`/api/admin/alerts/rules/${id}/test`, { method: "POST" });
+}
+
+export async function evaluateAlertsNow(): Promise<{ emitted: AlertEvent[]; count: number }> {
+  return adminFetch<{ emitted: AlertEvent[]; count: number }>("/api/admin/alerts/evaluate", {
+    method: "POST",
+  });
+}
+
+export async function listAlertEvents(limit = 100): Promise<AlertEvent[]> {
+  const res = await adminFetch<{ items: AlertEvent[] }>(`/api/admin/alerts/events?limit=${limit}`);
+  return res.items || [];
+}
+
+export async function fetchRawPrometheusMetrics(): Promise<string> {
+  const resp = await fetch(`${API_BASE}/metrics`, { cache: "no-store" });
+  if (!resp.ok) throw new Error(`拉取 /metrics 失败：HTTP ${resp.status}`);
+  return resp.text();
 }
 
 export async function listLedgerEntries(tenantId?: number, limit = 50): Promise<QuotaLedgerEntry[]> {

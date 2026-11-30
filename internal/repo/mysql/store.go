@@ -53,12 +53,14 @@ type apiKeyRepoView struct{ s *Store }
 type channelRepoView struct{ s *Store }
 type ledgerRepoView struct{ s *Store }
 type pricingRepoView struct{ s *Store }
+type alertRepoView struct{ s *Store }
 
 func (s *Store) TenantRepo() domain.TenantRepo        { return tenantRepoView{s: s} }
 func (s *Store) APIKeyRepo() domain.APIKeyRepo        { return apiKeyRepoView{s: s} }
 func (s *Store) ChannelRepo() domain.ChannelRepo      { return channelRepoView{s: s} }
 func (s *Store) LedgerRepo() domain.LedgerRepo        { return ledgerRepoView{s: s} }
 func (s *Store) PricingRepo() domain.ModelPricingRepo { return pricingRepoView{s: s} }
+func (s *Store) AlertRepo() domain.AlertRepo          { return alertRepoView{s: s} }
 
 // --- TenantRepo ---
 
@@ -693,25 +695,37 @@ func (v ledgerRepoView) BatchPersistUsage(ctx context.Context, events []domain.U
 
 	// 1. Idempotent batch insert into usage_logs.
 	logPlaceholders := make([]string, 0, len(events))
-	logArgs := make([]any, 0, len(events)*18)
+	logArgs := make([]any, 0, len(events)*24)
 	for _, ev := range events {
 		createdAt := ev.CreatedAt
 		if createdAt.IsZero() {
 			createdAt = time.Now().UTC()
 		}
-		logPlaceholders = append(logPlaceholders, "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+		endpoint := ev.Endpoint
+		if endpoint == "" {
+			endpoint = "/v1/chat/completions"
+		}
+		var attemptsJSON any
+		if len(ev.Attempts) > 0 {
+			if b, jErr := json.Marshal(ev.Attempts); jErr == nil {
+				attemptsJSON = string(b)
+			}
+		}
+		logPlaceholders = append(logPlaceholders, "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
 		logArgs = append(logArgs,
-			ev.RequestID, ev.TenantID, ev.APIKeyID, ev.ChannelID, ev.ProviderType,
+			ev.RequestID, ev.TenantID, ev.APIKeyID, endpoint, ev.ChannelID, ev.ProviderType,
 			ev.RequestedModel, ev.ActualModel, ev.IsStream, ev.StatusCode,
 			ev.PromptTokens, ev.CompletionTokens, ev.ReservedQuota, ev.CostQuota,
-			ev.TTFTMs, ev.TotalLatencyMs, ev.RetryCount, ev.FinishStatus, ev.ErrorCode, createdAt,
+			ev.TTFTMs, ev.TotalLatencyMs, ev.RetryCount, ev.FinishStatus, ev.ErrorCode,
+			ev.ErrorDetail, ev.RequestSummary, ev.ResponseSummary, attemptsJSON, createdAt,
 		)
 	}
 	logSQL := `INSERT IGNORE INTO usage_logs (
-		request_id, tenant_id, api_key_id, channel_id, provider_type,
+		request_id, tenant_id, api_key_id, endpoint, channel_id, provider_type,
 		requested_model, actual_model, is_stream, status_code,
 		prompt_tokens, completion_tokens, reserved_quota, cost_quota,
-		ttft_ms, total_latency_ms, retry_count, finish_status, error_code, created_at
+		ttft_ms, total_latency_ms, retry_count, finish_status, error_code,
+		error_detail, request_summary, response_summary, attempts_json, created_at
 	) VALUES ` + strings.Join(logPlaceholders, ",")
 	if _, err := tx.ExecContext(ctx, logSQL, logArgs...); err != nil {
 		return err
@@ -835,22 +849,33 @@ func (v ledgerRepoView) HasUsageLog(ctx context.Context, requestID string) (bool
 	return true, nil
 }
 
-func (v ledgerRepoView) GetUsageLogByRequestID(ctx context.Context, requestID string) (*domain.UsageLog, error) {
-	const q = `SELECT id, request_id, tenant_id, api_key_id, channel_id, provider_type, requested_model, actual_model, is_stream, status_code, prompt_tokens, completion_tokens, reserved_quota, cost_quota, ttft_ms, total_latency_ms, retry_count, finish_status, error_code, created_at FROM usage_logs WHERE request_id = ? LIMIT 1`
+const usageLogCols = `id, request_id, tenant_id, api_key_id, endpoint, channel_id, provider_type, requested_model, actual_model, is_stream, status_code, prompt_tokens, completion_tokens, reserved_quota, cost_quota, ttft_ms, total_latency_ms, retry_count, finish_status, error_code, error_detail, request_summary, response_summary, attempts_json, created_at`
+
+func scanUsageLog(row interface{ Scan(...any) error }) (*domain.UsageLog, error) {
 	var u domain.UsageLog
-	err := v.s.db.QueryRowContext(ctx, q, requestID).Scan(
-		&u.ID, &u.RequestID, &u.TenantID, &u.APIKeyID, &u.ChannelID, &u.ProviderType,
+	var attemptsRaw sql.NullString
+	err := row.Scan(
+		&u.ID, &u.RequestID, &u.TenantID, &u.APIKeyID, &u.Endpoint, &u.ChannelID, &u.ProviderType,
 		&u.RequestedModel, &u.ActualModel, &u.IsStream, &u.StatusCode,
 		&u.PromptTokens, &u.CompletionTokens, &u.ReservedQuota, &u.CostQuota,
-		&u.TTFTMs, &u.TotalLatencyMs, &u.RetryCount, &u.FinishStatus, &u.ErrorCode, &u.CreatedAt,
+		&u.TTFTMs, &u.TotalLatencyMs, &u.RetryCount, &u.FinishStatus, &u.ErrorCode,
+		&u.ErrorDetail, &u.RequestSummary, &u.ResponseSummary, &attemptsRaw, &u.CreatedAt,
 	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
 	if err != nil {
 		return nil, err
 	}
+	if attemptsRaw.Valid && strings.TrimSpace(attemptsRaw.String) != "" && attemptsRaw.String != "null" {
+		_ = json.Unmarshal([]byte(attemptsRaw.String), &u.Attempts)
+	}
 	return &u, nil
+}
+
+func (v ledgerRepoView) GetUsageLogByRequestID(ctx context.Context, requestID string) (*domain.UsageLog, error) {
+	u, err := scanUsageLog(v.s.db.QueryRowContext(ctx, `SELECT `+usageLogCols+` FROM usage_logs WHERE request_id = ? LIMIT 1`, requestID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return u, err
 }
 
 func (v ledgerRepoView) ListUsageLogs(ctx context.Context, filter domain.UsageLogFilter) ([]domain.UsageLog, error) {
@@ -868,7 +893,23 @@ func (v ledgerRepoView) ListUsageLogs(ctx context.Context, filter domain.UsageLo
 		conds = append(conds, "channel_id = ?")
 		args = append(args, filter.ChannelID)
 	}
-	query := `SELECT id, request_id, tenant_id, api_key_id, channel_id, provider_type, requested_model, actual_model, is_stream, status_code, prompt_tokens, completion_tokens, reserved_quota, cost_quota, ttft_ms, total_latency_ms, retry_count, finish_status, error_code, created_at FROM usage_logs`
+	if reqID := strings.TrimSpace(filter.RequestID); reqID != "" {
+		conds = append(conds, "request_id LIKE ?")
+		args = append(args, "%"+reqID+"%")
+	}
+	if mdl := strings.ToLower(strings.TrimSpace(filter.Model)); mdl != "" {
+		conds = append(conds, "LOWER(requested_model) LIKE ?")
+		args = append(args, "%"+mdl+"%")
+	}
+	switch strings.ToLower(strings.TrimSpace(filter.StatusClass)) {
+	case "error":
+		conds = append(conds, "(status_code >= 400 OR finish_status <> 'ok')")
+	case "slow":
+		conds = append(conds, "(ttft_ms >= 2000 OR total_latency_ms >= 5000)")
+	case "retried":
+		conds = append(conds, "retry_count > 0")
+	}
+	query := `SELECT ` + usageLogCols + ` FROM usage_logs`
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -883,16 +924,11 @@ func (v ledgerRepoView) ListUsageLogs(ctx context.Context, filter domain.UsageLo
 
 	var out []domain.UsageLog
 	for rows.Next() {
-		var u domain.UsageLog
-		if err := rows.Scan(
-			&u.ID, &u.RequestID, &u.TenantID, &u.APIKeyID, &u.ChannelID, &u.ProviderType,
-			&u.RequestedModel, &u.ActualModel, &u.IsStream, &u.StatusCode,
-			&u.PromptTokens, &u.CompletionTokens, &u.ReservedQuota, &u.CostQuota,
-			&u.TTFTMs, &u.TotalLatencyMs, &u.RetryCount, &u.FinishStatus, &u.ErrorCode, &u.CreatedAt,
-		); err != nil {
+		u, err := scanUsageLog(rows)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, u)
+		out = append(out, *u)
 	}
 	return out, rows.Err()
 }
@@ -1162,4 +1198,163 @@ func (v pricingRepoView) Delete(ctx context.Context, id uint64) error {
 		return domain.ErrNotFound("model pricing not found")
 	}
 	return nil
+}
+
+// --- AlertRepo ---
+
+const alertRuleCols = `id, name, rule_type, threshold_value, cooldown_sec, webhook_type, webhook_url, enabled, created_at, updated_at`
+
+func scanAlertRule(row interface{ Scan(...any) error }) (*domain.AlertRule, error) {
+	var r domain.AlertRule
+	err := row.Scan(
+		&r.ID, &r.Name, &r.RuleType, &r.ThresholdValue, &r.CooldownSec,
+		&r.WebhookType, &r.WebhookURL, &r.Enabled, &r.CreatedAt, &r.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (v alertRepoView) ListRules(ctx context.Context) ([]domain.AlertRule, error) {
+	rows, err := v.s.db.QueryContext(ctx, `SELECT `+alertRuleCols+` FROM alert_rules ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.AlertRule
+	for rows.Next() {
+		r, err := scanAlertRule(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+func (v alertRepoView) GetRuleByID(ctx context.Context, id uint64) (*domain.AlertRule, error) {
+	r, err := scanAlertRule(v.s.db.QueryRowContext(ctx, `SELECT `+alertRuleCols+` FROM alert_rules WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return r, err
+}
+
+func (v alertRepoView) SaveRule(ctx context.Context, r *domain.AlertRule) error {
+	if r == nil || strings.TrimSpace(r.Name) == "" {
+		return domain.ErrInvalidRequest("alert rule name is required", nil)
+	}
+	name := strings.TrimSpace(r.Name)
+	ruleType := strings.TrimSpace(r.RuleType)
+	webhookType := strings.TrimSpace(r.WebhookType)
+	if webhookType == "" {
+		webhookType = "generic"
+	}
+	webhookURL := strings.TrimSpace(r.WebhookURL)
+	cooldown := r.CooldownSec
+	if cooldown <= 0 {
+		cooldown = 300
+	}
+
+	if r.ID > 0 {
+		existing, err := v.GetRuleByID(ctx, r.ID)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			if _, err := v.s.db.ExecContext(ctx,
+				`UPDATE alert_rules SET name = ?, rule_type = ?, threshold_value = ?, cooldown_sec = ?, webhook_type = ?, webhook_url = ?, enabled = ? WHERE id = ?`,
+				name, ruleType, r.ThresholdValue, cooldown, webhookType, webhookURL, r.Enabled, r.ID,
+			); err != nil {
+				return err
+			}
+			saved, err := v.GetRuleByID(ctx, r.ID)
+			if err == nil && saved != nil {
+				*r = *saved
+			}
+			return nil
+		}
+	}
+
+	res, err := v.s.db.ExecContext(ctx,
+		`INSERT INTO alert_rules (name, rule_type, threshold_value, cooldown_sec, webhook_type, webhook_url, enabled) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		name, ruleType, r.ThresholdValue, cooldown, webhookType, webhookURL, r.Enabled,
+	)
+	if err != nil {
+		return err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return err
+	}
+	r.ID = uint64(id)
+	saved, err := v.GetRuleByID(ctx, r.ID)
+	if err == nil && saved != nil {
+		*r = *saved
+	}
+	return nil
+}
+
+func (v alertRepoView) DeleteRule(ctx context.Context, id uint64) error {
+	res, err := v.s.db.ExecContext(ctx, `DELETE FROM alert_rules WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return domain.ErrNotFound("alert rule not found")
+	}
+	return nil
+}
+
+func (v alertRepoView) CreateEvent(ctx context.Context, ev *domain.AlertEvent) error {
+	if ev == nil {
+		return nil
+	}
+	createdAt := ev.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	res, err := v.s.db.ExecContext(ctx,
+		`INSERT INTO alert_events (rule_id, rule_name, rule_type, severity, dedup_key, title, message, webhook_status, webhook_error, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ev.RuleID, ev.RuleName, ev.RuleType, ev.Severity, ev.DedupKey,
+		ev.Title, ev.Message, ev.WebhookStatus, ev.WebhookError, createdAt,
+	)
+	if err != nil {
+		return err
+	}
+	id, err := res.LastInsertId()
+	if err == nil {
+		ev.ID = uint64(id)
+		ev.CreatedAt = createdAt
+	}
+	return nil
+}
+
+func (v alertRepoView) ListEvents(ctx context.Context, limit int) ([]domain.AlertEvent, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := v.s.db.QueryContext(ctx,
+		`SELECT id, rule_id, rule_name, rule_type, severity, dedup_key, title, message, webhook_status, webhook_error, created_at FROM alert_events ORDER BY id DESC LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.AlertEvent
+	for rows.Next() {
+		var ev domain.AlertEvent
+		if err := rows.Scan(
+			&ev.ID, &ev.RuleID, &ev.RuleName, &ev.RuleType, &ev.Severity,
+			&ev.DedupKey, &ev.Title, &ev.Message, &ev.WebhookStatus, &ev.WebhookError, &ev.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
 }

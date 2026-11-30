@@ -3,9 +3,32 @@ package domain
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+var secretRedactionRe = regexp.MustCompile(`(?i)\b(sk-[A-Za-z0-9_-]{6,}|Bearer\s+[A-Za-z0-9._-]{8,})`)
+
+// SanitizeTraceText masks inline API keys/Bearer tokens and truncates safely on UTF-8 rune boundaries.
+func SanitizeTraceText(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s = secretRedactionRe.ReplaceAllStringFunc(s, func(match string) string {
+		if strings.HasPrefix(strings.ToLower(match), "bearer ") {
+			return "Bearer ***REDACTED***"
+		}
+		return "sk-***REDACTED***"
+	})
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:maxRunes]) + "...(truncated)"
+}
 
 // MicroQuotaPerUSD defines the integer billing resolution: 1 USD = 500,000 micro_quota.
 const MicroQuotaPerUSD int64 = 500_000
@@ -175,51 +198,72 @@ type QuotaLedgerEntry struct {
 	CreatedAt        time.Time `json:"created_at"`
 }
 
+// AttemptTrace records a single upstream channel routing & execution attempt during failover.
+type AttemptTrace struct {
+	Attempt    int    `json:"attempt"`
+	ChannelID  uint64 `json:"channel_id"`
+	Provider   string `json:"provider"`
+	Model      string `json:"model"`
+	StatusCode int    `json:"status_code"`
+	LatencyMs  int    `json:"latency_ms"`
+	Error      string `json:"error,omitempty"`
+}
+
 // UsageLog represents an observable request record persisted to usage_logs.
 type UsageLog struct {
-	ID               uint64    `json:"id"`
-	RequestID        string    `json:"request_id"`
-	TenantID         uint64    `json:"tenant_id"`
-	APIKeyID         uint64    `json:"api_key_id"`
-	ChannelID        uint64    `json:"channel_id"`
-	ProviderType     string    `json:"provider_type"`
-	RequestedModel   string    `json:"requested_model"`
-	ActualModel      string    `json:"actual_model"`
-	IsStream         bool      `json:"is_stream"`
-	StatusCode       int       `json:"status_code"`
-	PromptTokens     int       `json:"prompt_tokens"`
-	CompletionTokens int       `json:"completion_tokens"`
-	ReservedQuota    int64     `json:"reserved_quota"`
-	CostQuota        int64     `json:"cost_quota"`
-	TTFTMs           int       `json:"ttft_ms"`
-	TotalLatencyMs   int       `json:"total_latency_ms"`
-	RetryCount       int       `json:"retry_count"`
-	FinishStatus     string    `json:"finish_status"` // ok | client_canceled | upstream_error | reconciled
-	ErrorCode        string    `json:"error_code"`
-	CreatedAt        time.Time `json:"created_at"`
+	ID               uint64         `json:"id"`
+	RequestID        string         `json:"request_id"`
+	TenantID         uint64         `json:"tenant_id"`
+	APIKeyID         uint64         `json:"api_key_id"`
+	Endpoint         string         `json:"endpoint"`
+	ChannelID        uint64         `json:"channel_id"`
+	ProviderType     string         `json:"provider_type"`
+	RequestedModel   string         `json:"requested_model"`
+	ActualModel      string         `json:"actual_model"`
+	IsStream         bool           `json:"is_stream"`
+	StatusCode       int            `json:"status_code"`
+	PromptTokens     int            `json:"prompt_tokens"`
+	CompletionTokens int            `json:"completion_tokens"`
+	ReservedQuota    int64          `json:"reserved_quota"`
+	CostQuota        int64          `json:"cost_quota"`
+	TTFTMs           int            `json:"ttft_ms"`
+	TotalLatencyMs   int            `json:"total_latency_ms"`
+	RetryCount       int            `json:"retry_count"`
+	FinishStatus     string         `json:"finish_status"` // ok | client_canceled | upstream_error | rejected | reconciled
+	ErrorCode        string         `json:"error_code"`
+	ErrorDetail      string         `json:"error_detail,omitempty"`
+	RequestSummary   string         `json:"request_summary,omitempty"`
+	ResponseSummary  string         `json:"response_summary,omitempty"`
+	Attempts         []AttemptTrace `json:"attempts,omitempty"`
+	CreatedAt        time.Time      `json:"created_at"`
 }
 
 // UsageSettledEvent is the Kafka payload emitted after a request settles.
 type UsageSettledEvent struct {
-	RequestID        string    `json:"request_id"`
-	TenantID         uint64    `json:"tenant_id"`
-	APIKeyID         uint64    `json:"api_key_id"`
-	ChannelID        uint64    `json:"channel_id"`
-	ProviderType     string    `json:"provider_type"`
-	RequestedModel   string    `json:"requested_model"`
-	ActualModel      string    `json:"actual_model"`
-	IsStream         bool      `json:"is_stream"`
-	StatusCode       int       `json:"status_code"`
-	PromptTokens     int       `json:"prompt_tokens"`
-	CompletionTokens int       `json:"completion_tokens"`
-	ReservedQuota    int64     `json:"reserved_quota"`
-	CostQuota        int64     `json:"cost_quota"`
-	TTFTMs           int       `json:"ttft_ms"`
-	TotalLatencyMs   int       `json:"total_latency_ms"`
-	RetryCount       int       `json:"retry_count"`
-	FinishStatus     string    `json:"finish_status"`
-	ErrorCode        string    `json:"error_code"`
-	CreatedAt        time.Time `json:"created_at"`
+	RequestID        string         `json:"request_id"`
+	TenantID         uint64         `json:"tenant_id"`
+	APIKeyID         uint64         `json:"api_key_id"`
+	Endpoint         string         `json:"endpoint"`
+	ChannelID        uint64         `json:"channel_id"`
+	ProviderType     string         `json:"provider_type"`
+	RequestedModel   string         `json:"requested_model"`
+	ActualModel      string         `json:"actual_model"`
+	IsStream         bool           `json:"is_stream"`
+	StatusCode       int            `json:"status_code"`
+	PromptTokens     int            `json:"prompt_tokens"`
+	CompletionTokens int            `json:"completion_tokens"`
+	ReservedQuota    int64          `json:"reserved_quota"`
+	CostQuota        int64          `json:"cost_quota"`
+	TTFTMs           int            `json:"ttft_ms"`
+	TotalLatencyMs   int            `json:"total_latency_ms"`
+	RetryCount       int            `json:"retry_count"`
+	FinishStatus     string         `json:"finish_status"`
+	ErrorCode        string         `json:"error_code"`
+	ErrorDetail      string         `json:"error_detail,omitempty"`
+	RequestSummary   string         `json:"request_summary,omitempty"`
+	ResponseSummary  string         `json:"response_summary,omitempty"`
+	Attempts         []AttemptTrace `json:"attempts,omitempty"`
+	CreatedAt        time.Time      `json:"created_at"`
 }
 
 // PromptTokensDetails breaks down cached input token usage.
@@ -537,9 +581,51 @@ func DefaultModelPricings() []ModelPricing {
 
 // UsageLogFilter narrows audit log queries in the control plane.
 type UsageLogFilter struct {
-	TenantID  uint64 `json:"tenant_id,omitempty"`
-	ChannelID uint64 `json:"channel_id,omitempty"`
-	Limit     int    `json:"limit,omitempty"`
+	TenantID    uint64 `json:"tenant_id,omitempty"`
+	ChannelID   uint64 `json:"channel_id,omitempty"`
+	RequestID   string `json:"request_id,omitempty"`
+	Model       string `json:"model,omitempty"`
+	StatusClass string `json:"status_class,omitempty"` // ""|"all"|"error"|"slow"|"retried"
+	Limit       int    `json:"limit,omitempty"`
+}
+
+// AlertRule defines an automated monitoring alert rule and optional Webhook target.
+type AlertRule struct {
+	ID             uint64    `json:"id"`
+	Name           string    `json:"name"`
+	RuleType       string    `json:"rule_type"`    // breaker_open | error_rate | budget_threshold
+	ThresholdValue int       `json:"threshold_value"`
+	CooldownSec    int       `json:"cooldown_sec"`
+	WebhookType    string    `json:"webhook_type"` // feishu | dingtalk | wecom | generic
+	WebhookURL     string    `json:"webhook_url"`
+	Enabled        bool      `json:"enabled"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// AlertEvent records an emitted monitoring alert and its webhook delivery status.
+type AlertEvent struct {
+	ID            uint64    `json:"id"`
+	RuleID        uint64    `json:"rule_id"`
+	RuleName      string    `json:"rule_name"`
+	RuleType      string    `json:"rule_type"`
+	Severity      string    `json:"severity"` // info | warning | critical
+	DedupKey      string    `json:"dedup_key,omitempty"`
+	Title         string    `json:"title"`
+	Message       string    `json:"message"`
+	WebhookStatus string    `json:"webhook_status"` // skipped | sent | failed
+	WebhookError  string    `json:"webhook_error,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// DefaultAlertRules returns built-in monitoring rules seeded in embedded mode and initial SQL.
+func DefaultAlertRules() []AlertRule {
+	now := time.Now().UTC()
+	return []AlertRule{
+		{ID: 1, Name: "渠道熔断与限流隔离告警", RuleType: "breaker_open", ThresholdValue: 1, CooldownSec: 300, WebhookType: "feishu", Enabled: true, CreatedAt: now, UpdatedAt: now},
+		{ID: 2, Name: "全局上游 5xx 错误率告警", RuleType: "error_rate", ThresholdValue: 20, CooldownSec: 300, WebhookType: "generic", Enabled: true, CreatedAt: now, UpdatedAt: now},
+		{ID: 3, Name: "租户配额或周期预算超 80% 预警", RuleType: "budget_threshold", ThresholdValue: 80, CooldownSec: 600, WebhookType: "feishu", Enabled: true, CreatedAt: now, UpdatedAt: now},
+	}
 }
 
 // TimeSeriesPoint aggregates throughput and latency within one chronological time bucket.

@@ -37,13 +37,15 @@ func (h *RelayHandler) HandleEmbeddings(w http.ResponseWriter, r *http.Request) 
 		domain.ErrInvalidRequest("model field is required", nil).WriteJSON(w)
 		return
 	}
-	if req.Input == nil || len(req.ParseInputs()) == 0 {
+	inputs := req.ParseInputs()
+	if req.Input == nil || len(inputs) == 0 {
 		domain.ErrInvalidRequest("input field must not be empty", nil).WriteJSON(w)
 		return
 	}
 
+	reqSummary := domain.SanitizeTraceText(fmt.Sprintf("[inputs=%d] %s", len(inputs), inputs[0]), 480)
 	estTokens := EstimateEmbeddingTokens(req.Input)
-	h.relayJSONEndpoint(w, r, reqID, reqStart, req.Model, estTokens, "/v1/embeddings", rawBody)
+	h.relayJSONEndpoint(w, r, reqID, reqStart, req.Model, estTokens, "/v1/embeddings", reqSummary, rawBody)
 }
 
 // HandleRerank serves POST /v1/rerank through full auth, 3D rate limit,
@@ -71,8 +73,9 @@ func (h *RelayHandler) HandleRerank(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	reqSummary := domain.SanitizeTraceText(fmt.Sprintf("[docs=%d] query=%s", len(req.Documents), req.Query), 480)
 	estTokens := EstimateRerankTokens(req.Query, req.Documents)
-	h.relayJSONEndpoint(w, r, reqID, reqStart, req.Model, estTokens, "/v1/rerank", rawBody)
+	h.relayJSONEndpoint(w, r, reqID, reqStart, req.Model, estTokens, "/v1/rerank", reqSummary, rawBody)
 }
 
 func (h *RelayHandler) relayJSONEndpoint(
@@ -83,9 +86,10 @@ func (h *RelayHandler) relayJSONEndpoint(
 	model string,
 	estPromptTokens int,
 	endpointSuffix string,
+	reqSummary string,
 	rawBody []byte,
 ) {
-	adm, ok := h.admitRequest(w, r, reqID, reqStart, model, estPromptTokens, func(mp *domain.ModelPricing) int64 {
+	adm, ok := h.admitRequest(w, r, reqID, reqStart, endpointSuffix, model, reqSummary, estPromptTokens, func(mp *domain.ModelPricing) int64 {
 		return CalculateQuotaWithPricing(mp, model, "default", estPromptTokens, 0, 0)
 	})
 	if !ok {
@@ -94,6 +98,7 @@ func (h *RelayHandler) relayJSONEndpoint(
 
 	key, tenant, mp, reservedQuota := adm.key, adm.tenant, adm.pricing, adm.reservedQuota
 	excluded := make(map[uint64]struct{}, maxFailoverAttempts)
+	attempts := make([]domain.AttemptTrace, 0, maxFailoverAttempts)
 	var lastErr *domain.GatewayError
 	retryCount := 0
 
@@ -116,6 +121,9 @@ func (h *RelayHandler) relayJSONEndpoint(
 		plainKey, err := crypto.DecryptAESGCM(ch.APIKeyCipher, h.aesKey)
 		if err != nil {
 			h.log.Error("decrypt channel api key failed", slog.Uint64("channel_id", ch.ID), slog.Any("err", err))
+			attempts = append(attempts, domain.AttemptTrace{
+				Attempt: attempt + 1, ChannelID: ch.ID, Provider: ch.ProviderType, Model: model, StatusCode: http.StatusBadGateway, Error: "channel credential decrypt error",
+			})
 			lastErr = domain.ErrUpstreamFailure("channel credential decrypt error", err)
 			retryCount++
 			continue
@@ -132,6 +140,9 @@ func (h *RelayHandler) relayJSONEndpoint(
 		targetURL := strings.TrimRight(ch.BaseURL, "/") + endpointSuffix
 		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(outboundBody))
 		if err != nil {
+			attempts = append(attempts, domain.AttemptTrace{
+				Attempt: attempt + 1, ChannelID: ch.ID, Provider: ch.ProviderType, Model: actualModel, StatusCode: http.StatusBadGateway, Error: domain.SanitizeTraceText(err.Error(), 240),
+			})
 			lastErr = domain.ErrUpstreamFailure("failed to build upstream request", err)
 			retryCount++
 			continue
@@ -148,10 +159,16 @@ func (h *RelayHandler) relayJSONEndpoint(
 		if doErr != nil {
 			h.balancer.ReleaseInflight(ch.ID)
 			if r.Context().Err() != nil {
-				h.cleanupPreResponseAbort(reqID, tenant.ID, key.ID, ch, actualModel, model, false, reservedQuota, retryCount, reqStart, "client_canceled")
+				attempts = append(attempts, domain.AttemptTrace{
+					Attempt: attempt + 1, ChannelID: ch.ID, Provider: ch.ProviderType, Model: actualModel, StatusCode: 499, LatencyMs: int(time.Since(attemptStart).Milliseconds()), Error: "client_canceled",
+				})
+				h.cleanupPreResponseAbort(reqID, tenant.ID, key.ID, ch, endpointSuffix, actualModel, model, false, reservedQuota, retryCount, reqStart, "client_canceled", reqSummary, attempts)
 				return
 			}
 			h.balancer.ReportFailure(ch.ID, http.StatusBadGateway, 0, false)
+			attempts = append(attempts, domain.AttemptTrace{
+				Attempt: attempt + 1, ChannelID: ch.ID, Provider: ch.ProviderType, Model: actualModel, StatusCode: http.StatusBadGateway, LatencyMs: int(time.Since(attemptStart).Milliseconds()), Error: domain.SanitizeTraceText(doErr.Error(), 240),
+			})
 			lastErr = domain.ErrUpstreamFailure("upstream request failed", doErr)
 			retryCount++
 			continue
@@ -170,6 +187,9 @@ func (h *RelayHandler) relayJSONEndpoint(
 				h.cache.InvalidateRoutes(context.Background())
 			}
 
+			attempts = append(attempts, domain.AttemptTrace{
+				Attempt: attempt + 1, ChannelID: ch.ID, Provider: ch.ProviderType, Model: actualModel, StatusCode: resp.StatusCode, LatencyMs: int(time.Since(attemptStart).Milliseconds()), Error: domain.SanitizeTraceText(string(errSnippet), 240),
+			})
 			lastErr = &domain.GatewayError{
 				HTTPStatus: resp.StatusCode,
 				Type:       "upstream_error",
@@ -185,6 +205,9 @@ func (h *RelayHandler) relayJSONEndpoint(
 		h.balancer.ReleaseInflight(ch.ID)
 		if readErr != nil {
 			h.balancer.ReportFailure(ch.ID, http.StatusBadGateway, 0, false)
+			attempts = append(attempts, domain.AttemptTrace{
+				Attempt: attempt + 1, ChannelID: ch.ID, Provider: ch.ProviderType, Model: actualModel, StatusCode: http.StatusBadGateway, LatencyMs: int(time.Since(attemptStart).Milliseconds()), Error: domain.SanitizeTraceText(readErr.Error(), 240),
+			})
 			lastErr = domain.ErrUpstreamFailure("failed to read upstream response", readErr)
 			retryCount++
 			continue
@@ -205,10 +228,14 @@ func (h *RelayHandler) relayJSONEndpoint(
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		setFluxGateTelemetryHeaders(w, ch, latencyMs, retryCount, reservedQuota)
 
+		attempts = append(attempts, domain.AttemptTrace{
+			Attempt: attempt + 1, ChannelID: ch.ID, Provider: ch.ProviderType, Model: actualModel, StatusCode: http.StatusOK, LatencyMs: latencyMs,
+		})
 		h.emitUsageEvent(domain.UsageSettledEvent{
 			RequestID:        reqID,
 			TenantID:         tenant.ID,
 			APIKeyID:         key.ID,
+			Endpoint:         endpointSuffix,
 			ChannelID:        ch.ID,
 			ProviderType:     ch.ProviderType,
 			RequestedModel:   model,
@@ -223,6 +250,9 @@ func (h *RelayHandler) relayJSONEndpoint(
 			TotalLatencyMs:   int(time.Since(reqStart).Milliseconds()),
 			RetryCount:       retryCount,
 			FinishStatus:     "ok",
+			RequestSummary:   reqSummary,
+			ResponseSummary:  summarizeJSONEndpointResponse(endpointSuffix, respBytes),
+			Attempts:         attempts,
 			CreatedAt:        time.Now().UTC(),
 		})
 
@@ -231,7 +261,33 @@ func (h *RelayHandler) relayJSONEndpoint(
 		return
 	}
 
-	h.finishFailedRequest(w, reqID, tenant.ID, key.ID, model, false, reservedQuota, retryCount, reqStart, lastErr)
+	h.finishFailedRequest(w, reqID, tenant.ID, key.ID, endpointSuffix, model, false, reservedQuota, retryCount, reqStart, reqSummary, attempts, lastErr)
+}
+
+func summarizeJSONEndpointResponse(endpoint string, respBytes []byte) string {
+	switch endpoint {
+	case "/v1/embeddings":
+		var out domain.EmbeddingResponse
+		if err := json.Unmarshal(respBytes, &out); err == nil {
+			dim := 0
+			if len(out.Data) > 0 {
+				if vec, ok := out.Data[0].Embedding.([]any); ok {
+					dim = len(vec)
+				}
+			}
+			return fmt.Sprintf("vectors=%d dim=%d", len(out.Data), dim)
+		}
+	case "/v1/rerank":
+		var out domain.RerankResponse
+		if err := json.Unmarshal(respBytes, &out); err == nil {
+			topScore := 0.0
+			if len(out.Results) > 0 {
+				topScore = out.Results[0].RelevanceScore
+			}
+			return fmt.Sprintf("results=%d top_score=%.4f", len(out.Results), topScore)
+		}
+	}
+	return ""
 }
 
 func rewriteModelField(raw []byte, actualModel string) ([]byte, error) {

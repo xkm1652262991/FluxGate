@@ -22,18 +22,22 @@ type Store struct {
 	nextKeyID     uint64
 	nextChannelID uint64
 	nextAbilityID uint64
-	nextLedgerID  uint64
-	nextLogID     uint64
-	nextPricingID uint64
+	nextLedgerID     uint64
+	nextLogID        uint64
+	nextPricingID    uint64
+	nextAlertRuleID  uint64
+	nextAlertEventID uint64
 
-	tenants   map[uint64]*domain.Tenant
-	apiKeys   map[uint64]*domain.APIKey
-	keyHashes map[string]uint64
-	channels  map[uint64]*domain.Channel
-	abilities []domain.ChannelAbility
-	ledger    []domain.QuotaLedgerEntry
-	usageLogs []domain.UsageLog
-	pricings  map[string]*domain.ModelPricing
+	tenants     map[uint64]*domain.Tenant
+	apiKeys     map[uint64]*domain.APIKey
+	keyHashes   map[string]uint64
+	channels    map[uint64]*domain.Channel
+	abilities   []domain.ChannelAbility
+	ledger      []domain.QuotaLedgerEntry
+	usageLogs   []domain.UsageLog
+	pricings    map[string]*domain.ModelPricing
+	alertRules  map[uint64]*domain.AlertRule
+	alertEvents []domain.AlertEvent
 
 	seenUsageReqs  map[string]struct{}
 	seenLedgerKeys map[string]struct{}
@@ -43,20 +47,23 @@ type Store struct {
 func NewStore() *Store {
 	now := time.Now().UTC()
 	s := &Store{
-		nextTenantID:   2,
-		nextKeyID:      1,
-		nextChannelID:  1,
-		nextAbilityID:  1,
-		nextLedgerID:   2,
-		nextLogID:      1,
-		nextPricingID:  1,
-		tenants:        make(map[uint64]*domain.Tenant),
-		apiKeys:        make(map[uint64]*domain.APIKey),
-		keyHashes:      make(map[string]uint64),
-		channels:       make(map[uint64]*domain.Channel),
-		pricings:       make(map[string]*domain.ModelPricing),
-		seenUsageReqs:  make(map[string]struct{}),
-		seenLedgerKeys: make(map[string]struct{}),
+		nextTenantID:     2,
+		nextKeyID:        1,
+		nextChannelID:    1,
+		nextAbilityID:    1,
+		nextLedgerID:     2,
+		nextLogID:        1,
+		nextPricingID:    1,
+		nextAlertRuleID:  1,
+		nextAlertEventID: 1,
+		tenants:          make(map[uint64]*domain.Tenant),
+		apiKeys:          make(map[uint64]*domain.APIKey),
+		keyHashes:        make(map[string]uint64),
+		channels:         make(map[uint64]*domain.Channel),
+		pricings:         make(map[string]*domain.ModelPricing),
+		alertRules:       make(map[uint64]*domain.AlertRule),
+		seenUsageReqs:    make(map[string]struct{}),
+		seenLedgerKeys:   make(map[string]struct{}),
 	}
 
 	for _, mp := range domain.DefaultModelPricings() {
@@ -64,6 +71,14 @@ func NewStore() *Store {
 		cp.ID = s.nextPricingID
 		s.nextPricingID++
 		s.pricings[strings.ToLower(cp.Model)] = &cp
+	}
+
+	for _, ar := range domain.DefaultAlertRules() {
+		cp := ar
+		if cp.ID >= s.nextAlertRuleID {
+			s.nextAlertRuleID = cp.ID + 1
+		}
+		s.alertRules[cp.ID] = &cp
 	}
 
 	s.tenants[1] = &domain.Tenant{
@@ -313,6 +328,7 @@ type apiKeyRepoView struct{ s *Store }
 type channelRepoView struct{ s *Store }
 type ledgerRepoView struct{ s *Store }
 type pricingRepoView struct{ s *Store }
+type alertRepoView struct{ s *Store }
 
 // TenantRepo returns the TenantRepo view over Store.
 func (s *Store) TenantRepo() domain.TenantRepo { return tenantRepoView{s: s} }
@@ -328,6 +344,9 @@ func (s *Store) LedgerRepo() domain.LedgerRepo { return ledgerRepoView{s: s} }
 
 // PricingRepo returns the ModelPricingRepo view over Store.
 func (s *Store) PricingRepo() domain.ModelPricingRepo { return pricingRepoView{s: s} }
+
+// AlertRepo returns the AlertRepo view over Store.
+func (s *Store) AlertRepo() domain.AlertRepo { return alertRepoView{s: s} }
 
 func (v tenantRepoView) GetByID(ctx context.Context, id uint64) (*domain.Tenant, error) {
 	return v.s.GetByID(ctx, id)
@@ -678,11 +697,16 @@ func (v ledgerRepoView) BatchPersistUsage(_ context.Context, events []domain.Usa
 			if createdAt.IsZero() {
 				createdAt = time.Now().UTC()
 			}
+			endpoint := ev.Endpoint
+			if endpoint == "" {
+				endpoint = "/v1/chat/completions"
+			}
 			v.s.usageLogs = append(v.s.usageLogs, domain.UsageLog{
 				ID:               v.s.nextLogID,
 				RequestID:        ev.RequestID,
 				TenantID:         ev.TenantID,
 				APIKeyID:         ev.APIKeyID,
+				Endpoint:         endpoint,
 				ChannelID:        ev.ChannelID,
 				ProviderType:     ev.ProviderType,
 				RequestedModel:   ev.RequestedModel,
@@ -698,6 +722,10 @@ func (v ledgerRepoView) BatchPersistUsage(_ context.Context, events []domain.Usa
 				RetryCount:       ev.RetryCount,
 				FinishStatus:     ev.FinishStatus,
 				ErrorCode:        ev.ErrorCode,
+				ErrorDetail:      ev.ErrorDetail,
+				RequestSummary:   ev.RequestSummary,
+				ResponseSummary:  ev.ResponseSummary,
+				Attempts:         slices.Clone(ev.Attempts),
 				CreatedAt:        createdAt,
 			})
 			v.s.nextLogID++
@@ -761,12 +789,20 @@ func (v ledgerRepoView) HasUsageLog(_ context.Context, requestID string) (bool, 
 	return ok, nil
 }
 
+func cloneUsageLog(u domain.UsageLog) domain.UsageLog {
+	cp := u
+	if u.Attempts != nil {
+		cp.Attempts = slices.Clone(u.Attempts)
+	}
+	return cp
+}
+
 func (v ledgerRepoView) GetUsageLogByRequestID(_ context.Context, requestID string) (*domain.UsageLog, error) {
 	v.s.mu.RLock()
 	defer v.s.mu.RUnlock()
 	for i := len(v.s.usageLogs) - 1; i >= 0; i-- {
 		if v.s.usageLogs[i].RequestID == requestID {
-			cp := v.s.usageLogs[i]
+			cp := cloneUsageLog(v.s.usageLogs[i])
 			return &cp, nil
 		}
 	}
@@ -781,6 +817,10 @@ func (v ledgerRepoView) ListUsageLogs(_ context.Context, filter domain.UsageLogF
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
+	reqNeedle := strings.ToLower(strings.TrimSpace(filter.RequestID))
+	modelNeedle := strings.ToLower(strings.TrimSpace(filter.Model))
+	statusClass := strings.ToLower(strings.TrimSpace(filter.StatusClass))
+
 	out := make([]domain.UsageLog, 0, min(limit, len(v.s.usageLogs)))
 	for i := len(v.s.usageLogs) - 1; i >= 0 && len(out) < limit; i-- {
 		row := v.s.usageLogs[i]
@@ -790,7 +830,27 @@ func (v ledgerRepoView) ListUsageLogs(_ context.Context, filter domain.UsageLogF
 		if filter.ChannelID > 0 && row.ChannelID != filter.ChannelID {
 			continue
 		}
-		out = append(out, row)
+		if reqNeedle != "" && !strings.Contains(strings.ToLower(row.RequestID), reqNeedle) {
+			continue
+		}
+		if modelNeedle != "" && !strings.Contains(strings.ToLower(row.RequestedModel), modelNeedle) {
+			continue
+		}
+		switch statusClass {
+		case "error":
+			if row.StatusCode < 400 && row.FinishStatus == "ok" {
+				continue
+			}
+		case "slow":
+			if row.TTFTMs < 2000 && row.TotalLatencyMs < 5000 {
+				continue
+			}
+		case "retried":
+			if row.RetryCount <= 0 {
+				continue
+			}
+		}
+		out = append(out, cloneUsageLog(row))
 	}
 	return out, nil
 }
@@ -909,4 +969,109 @@ func (v pricingRepoView) Delete(_ context.Context, id uint64) error {
 		}
 	}
 	return domain.ErrNotFound("model pricing not found")
+}
+
+// --- AlertRepo ---
+
+func (v alertRepoView) ListRules(_ context.Context) ([]domain.AlertRule, error) {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+	out := make([]domain.AlertRule, 0, len(v.s.alertRules))
+	for _, r := range v.s.alertRules {
+		out = append(out, *r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (v alertRepoView) GetRuleByID(_ context.Context, id uint64) (*domain.AlertRule, error) {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+	r, ok := v.s.alertRules[id]
+	if !ok {
+		return nil, nil
+	}
+	cp := *r
+	return &cp, nil
+}
+
+func (v alertRepoView) SaveRule(_ context.Context, r *domain.AlertRule) error {
+	if r == nil || strings.TrimSpace(r.Name) == "" {
+		return domain.ErrInvalidRequest("alert rule name is required", nil)
+	}
+	v.s.mu.Lock()
+	defer v.s.mu.Unlock()
+	now := time.Now().UTC()
+	if r.ID > 0 {
+		if cur, ok := v.s.alertRules[r.ID]; ok {
+			cur.Name = strings.TrimSpace(r.Name)
+			cur.RuleType = strings.TrimSpace(r.RuleType)
+			cur.ThresholdValue = r.ThresholdValue
+			cur.CooldownSec = r.CooldownSec
+			cur.WebhookType = strings.TrimSpace(r.WebhookType)
+			cur.WebhookURL = strings.TrimSpace(r.WebhookURL)
+			cur.Enabled = r.Enabled
+			cur.UpdatedAt = now
+			*r = *cur
+			return nil
+		}
+	}
+	cp := *r
+	cp.ID = v.s.nextAlertRuleID
+	v.s.nextAlertRuleID++
+	cp.Name = strings.TrimSpace(r.Name)
+	cp.RuleType = strings.TrimSpace(r.RuleType)
+	cp.WebhookType = strings.TrimSpace(r.WebhookType)
+	cp.WebhookURL = strings.TrimSpace(r.WebhookURL)
+	if cp.CooldownSec <= 0 {
+		cp.CooldownSec = 300
+	}
+	cp.CreatedAt = now
+	cp.UpdatedAt = now
+	v.s.alertRules[cp.ID] = &cp
+	*r = cp
+	return nil
+}
+
+func (v alertRepoView) DeleteRule(_ context.Context, id uint64) error {
+	v.s.mu.Lock()
+	defer v.s.mu.Unlock()
+	if _, ok := v.s.alertRules[id]; !ok {
+		return domain.ErrNotFound("alert rule not found")
+	}
+	delete(v.s.alertRules, id)
+	return nil
+}
+
+func (v alertRepoView) CreateEvent(_ context.Context, ev *domain.AlertEvent) error {
+	if ev == nil {
+		return nil
+	}
+	v.s.mu.Lock()
+	defer v.s.mu.Unlock()
+	cp := *ev
+	cp.ID = v.s.nextAlertEventID
+	v.s.nextAlertEventID++
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = time.Now().UTC()
+	}
+	v.s.alertEvents = append(v.s.alertEvents, cp)
+	if len(v.s.alertEvents) > 1000 {
+		v.s.alertEvents = v.s.alertEvents[len(v.s.alertEvents)-1000:]
+	}
+	*ev = cp
+	return nil
+}
+
+func (v alertRepoView) ListEvents(_ context.Context, limit int) ([]domain.AlertEvent, error) {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	out := make([]domain.AlertEvent, 0, min(limit, len(v.s.alertEvents)))
+	for i := len(v.s.alertEvents) - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, v.s.alertEvents[i])
+	}
+	return out, nil
 }

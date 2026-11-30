@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xukunming/fluxgate/internal/alert"
 	"github.com/xukunming/fluxgate/internal/balancer"
 	"github.com/xukunming/fluxgate/internal/cache"
 	"github.com/xukunming/fluxgate/internal/config"
@@ -30,6 +31,8 @@ type Handler struct {
 	channelRepo domain.ChannelRepo
 	ledgerRepo  domain.LedgerRepo
 	pricingRepo domain.ModelPricingRepo
+	alertRepo   domain.AlertRepo
+	alertEngine *alert.Engine
 	cache       *cache.Manager
 	balancer    *balancer.Router
 	quotaMgr    *quota.Manager
@@ -66,6 +69,12 @@ func (h *Handler) SetPricingRepo(repo domain.ModelPricingRepo) {
 	h.pricingRepo = repo
 }
 
+// SetAlertSubsystem attaches optional AlertRepo and AlertEngine for monitoring rules and webhook alerts.
+func (h *Handler) SetAlertSubsystem(repo domain.AlertRepo, eng *alert.Engine) {
+	h.alertRepo = repo
+	h.alertEngine = eng
+}
+
 // RegisterRoutes attaches all control-plane endpoints to mux.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/auth/login", h.handleLogin)
@@ -88,12 +97,20 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/channels/{id}/reset-breaker", h.withAdminAuth(h.handleResetChannelBreaker))
 
 	mux.HandleFunc("GET /api/admin/logs", h.withAdminAuth(h.handleListLogs))
+	mux.HandleFunc("GET /api/admin/logs/{request_id}", h.withAdminAuth(h.handleGetLogDetail))
 	mux.HandleFunc("GET /api/admin/ledger", h.withAdminAuth(h.handleListLedger))
 	mux.HandleFunc("GET /api/admin/metrics/overview", h.withAdminAuth(h.handleMetricsOverview))
 
 	mux.HandleFunc("GET /api/admin/pricings", h.withAdminAuth(h.handleListPricings))
 	mux.HandleFunc("POST /api/admin/pricings", h.withAdminAuth(h.handleUpsertPricing))
 	mux.HandleFunc("DELETE /api/admin/pricings/{id}", h.withAdminAuth(h.handleDeletePricing))
+
+	mux.HandleFunc("GET /api/admin/alerts/rules", h.withAdminAuth(h.handleListAlertRules))
+	mux.HandleFunc("POST /api/admin/alerts/rules", h.withAdminAuth(h.handleSaveAlertRule))
+	mux.HandleFunc("DELETE /api/admin/alerts/rules/{id}", h.withAdminAuth(h.handleDeleteAlertRule))
+	mux.HandleFunc("POST /api/admin/alerts/rules/{id}/test", h.withAdminAuth(h.handleTestAlertRule))
+	mux.HandleFunc("POST /api/admin/alerts/evaluate", h.withAdminAuth(h.handleEvaluateAlertsNow))
+	mux.HandleFunc("GET /api/admin/alerts/events", h.withAdminAuth(h.handleListAlertEvents))
 }
 
 func (h *Handler) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -743,7 +760,10 @@ func (h *Handler) handleChannelRuntimeStats(w http.ResponseWriter, r *http.Reque
 func (h *Handler) handleListLogs(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	filter := domain.UsageLogFilter{
-		Limit: parsePositiveIntOrDefault(q.Get("limit"), 50),
+		RequestID:   strings.TrimSpace(q.Get("request_id")),
+		Model:       strings.TrimSpace(q.Get("model")),
+		StatusClass: strings.TrimSpace(q.Get("status_class")),
+		Limit:       parsePositiveIntOrDefault(q.Get("limit"), 50),
 	}
 	if raw := strings.TrimSpace(q.Get("tenant_id")); raw != "" {
 		v, err := strconv.ParseUint(raw, 10, 64)
@@ -767,6 +787,24 @@ func (h *Handler) handleListLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) handleGetLogDetail(w http.ResponseWriter, r *http.Request) {
+	reqID := strings.TrimSpace(r.PathValue("request_id"))
+	if reqID == "" {
+		domain.ErrInvalidRequest("request_id is required", nil).WriteJSON(w)
+		return
+	}
+	item, err := h.ledgerRepo.GetUsageLogByRequestID(r.Context(), reqID)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if item == nil {
+		domain.ErrNotFound("usage log not found").WriteJSON(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
 }
 
 func (h *Handler) handleListLedger(w http.ResponseWriter, r *http.Request) {
@@ -873,6 +911,150 @@ func (h *Handler) handleDeletePricing(w http.ResponseWriter, r *http.Request) {
 		h.cache.InvalidatePricings(r.Context())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+// --- Alerting Rules & Events ---
+
+func (h *Handler) handleListAlertRules(w http.ResponseWriter, r *http.Request) {
+	if h.alertRepo == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": domain.DefaultAlertRules()})
+		return
+	}
+	items, err := h.alertRepo.ListRules(r.Context())
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) handleSaveAlertRule(w http.ResponseWriter, r *http.Request) {
+	if h.alertRepo == nil {
+		domain.ErrUpstreamFailure("alert repository not configured", nil).WriteJSON(w)
+		return
+	}
+	var body struct {
+		ID             uint64 `json:"id"`
+		Name           string `json:"name"`
+		RuleType       string `json:"rule_type"`
+		ThresholdValue int    `json:"threshold_value"`
+		CooldownSec    int    `json:"cooldown_sec"`
+		WebhookType    string `json:"webhook_type"`
+		WebhookURL     string `json:"webhook_url"`
+		Enabled        *bool  `json:"enabled"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
+		return
+	}
+	if strings.TrimSpace(body.Name) == "" {
+		domain.ErrInvalidRequest("alert rule name is required", nil).WriteJSON(w)
+		return
+	}
+	ruleType := strings.ToLower(strings.TrimSpace(body.RuleType))
+	switch ruleType {
+	case "breaker_open", "error_rate", "budget_threshold":
+	default:
+		domain.ErrInvalidRequest("invalid rule_type (must be breaker_open, error_rate, or budget_threshold)", nil).WriteJSON(w)
+		return
+	}
+	webhookType := strings.ToLower(strings.TrimSpace(body.WebhookType))
+	switch webhookType {
+	case "", "generic":
+		webhookType = "generic"
+	case "feishu", "dingtalk", "wecom":
+	default:
+		domain.ErrInvalidRequest("invalid webhook_type (must be feishu, dingtalk, wecom, or generic)", nil).WriteJSON(w)
+		return
+	}
+	enabled := true
+	if body.Enabled != nil {
+		enabled = *body.Enabled
+	}
+	rule := &domain.AlertRule{
+		ID:             body.ID,
+		Name:           strings.TrimSpace(body.Name),
+		RuleType:       ruleType,
+		ThresholdValue: body.ThresholdValue,
+		CooldownSec:    body.CooldownSec,
+		WebhookType:    webhookType,
+		WebhookURL:     strings.TrimSpace(body.WebhookURL),
+		Enabled:        enabled,
+	}
+	if err := h.alertRepo.SaveRule(r.Context(), rule); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rule)
+}
+
+func (h *Handler) handleDeleteAlertRule(w http.ResponseWriter, r *http.Request) {
+	if h.alertRepo == nil {
+		domain.ErrUpstreamFailure("alert repository not configured", nil).WriteJSON(w)
+		return
+	}
+	id, ok := parseUint64Path(w, r, "id")
+	if !ok {
+		return
+	}
+	if err := h.alertRepo.DeleteRule(r.Context(), id); err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+func (h *Handler) handleTestAlertRule(w http.ResponseWriter, r *http.Request) {
+	if h.alertRepo == nil || h.alertEngine == nil {
+		domain.ErrUpstreamFailure("alert engine not configured", nil).WriteJSON(w)
+		return
+	}
+	id, ok := parseUint64Path(w, r, "id")
+	if !ok {
+		return
+	}
+	rule, err := h.alertRepo.GetRuleByID(r.Context(), id)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if rule == nil {
+		domain.ErrNotFound("alert rule not found").WriteJSON(w)
+		return
+	}
+	ev, err := h.alertEngine.SendTestAlert(r.Context(), rule)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ev)
+}
+
+func (h *Handler) handleEvaluateAlertsNow(w http.ResponseWriter, r *http.Request) {
+	if h.alertEngine == nil {
+		domain.ErrUpstreamFailure("alert engine not configured", nil).WriteJSON(w)
+		return
+	}
+	emitted, err := h.alertEngine.EvaluateNow(r.Context())
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"emitted": emitted, "count": len(emitted)})
+}
+
+func (h *Handler) handleListAlertEvents(w http.ResponseWriter, r *http.Request) {
+	if h.alertRepo == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+		return
+	}
+	limit := parsePositiveIntOrDefault(r.URL.Query().Get("limit"), 100)
+	items, err := h.alertRepo.ListEvents(r.Context(), limit)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 // --- Helpers ---

@@ -95,11 +95,22 @@ export interface ChannelRuntimeStat {
   cluster_synced?: boolean;
 }
 
+export interface AttemptTrace {
+  attempt: number;
+  channel_id: number;
+  provider: string;
+  model: string;
+  status_code: number;
+  latency_ms: number;
+  error?: string;
+}
+
 export interface UsageLog {
   id: number;
   request_id: string;
   tenant_id: number;
   api_key_id: number;
+  endpoint?: string;
   channel_id: number;
   provider_type: string;
   requested_model: string;
@@ -115,6 +126,37 @@ export interface UsageLog {
   retry_count: number;
   finish_status: string;
   error_code: string;
+  error_detail?: string;
+  request_summary?: string;
+  response_summary?: string;
+  attempts?: AttemptTrace[];
+  created_at: string;
+}
+
+export interface AlertRule {
+  id: number;
+  name: string;
+  rule_type: "breaker_open" | "error_rate" | "budget_threshold" | string;
+  threshold_value: number;
+  cooldown_sec: number;
+  webhook_type: "feishu" | "dingtalk" | "wecom" | "generic" | string;
+  webhook_url: string;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AlertEvent {
+  id: number;
+  rule_id: number;
+  rule_name: string;
+  rule_type: string;
+  severity: "info" | "warning" | "critical" | string;
+  dedup_key?: string;
+  title: string;
+  message: string;
+  webhook_status: "skipped" | "sent" | "failed" | string;
+  webhook_error?: string;
   created_at: string;
 }
 

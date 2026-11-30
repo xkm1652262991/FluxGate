@@ -18,6 +18,7 @@ import (
 	"github.com/xukunming/fluxgate/internal/adaptor"
 	"github.com/xukunming/fluxgate/internal/cache"
 	"github.com/xukunming/fluxgate/internal/domain"
+	"github.com/xukunming/fluxgate/internal/observability"
 	"github.com/xukunming/fluxgate/internal/pkg/crypto"
 	"github.com/xukunming/fluxgate/internal/pkg/idgen"
 	"github.com/xukunming/fluxgate/internal/pkg/logger"
@@ -43,6 +44,7 @@ type RelayHandler struct {
 	sink        domain.UsageEventSink
 	rateLimiter domain.RateLimiter
 	quotaMgr    domain.QuotaManager
+	metrics     *observability.Registry
 	aesKey      []byte
 	client      *http.Client
 	log         *slog.Logger
@@ -88,6 +90,11 @@ func (h *RelayHandler) SetRateLimiter(rl domain.RateLimiter) {
 // SetQuotaManager attaches an optional Stage 3 two-phase QuotaManager.
 func (h *RelayHandler) SetQuotaManager(qm domain.QuotaManager) {
 	h.quotaMgr = qm
+}
+
+// SetMetrics attaches an optional Stage 7B Prometheus metrics registry.
+func (h *RelayHandler) SetMetrics(m *observability.Registry) {
+	h.metrics = m
 }
 
 func (h *RelayHandler) authenticate(r *http.Request) (*domain.APIKey, *domain.Tenant, *domain.GatewayError) {
@@ -187,8 +194,13 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	endpoint := r.URL.Path
+	if endpoint == "" {
+		endpoint = "/v1/chat/completions"
+	}
+	reqSummary := summarizeChatRequest(&req)
 	estPromptTokens := EstimatePromptTokens(req.Messages, req.Tools)
-	adm, ok := h.admitRequest(w, r, reqID, reqStart, req.Model, estPromptTokens, func(mp *domain.ModelPricing) int64 {
+	adm, ok := h.admitRequest(w, r, reqID, reqStart, endpoint, req.Model, reqSummary, estPromptTokens, func(mp *domain.ModelPricing) int64 {
 		return EstimateReserveQuota(&req, "", estPromptTokens, mp)
 	})
 	if !ok {
@@ -198,6 +210,7 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	reservedQuota := adm.reservedQuota
 	key, tenant, mp := adm.key, adm.tenant, adm.pricing
 	excluded := make(map[uint64]struct{}, maxFailoverAttempts)
+	attempts := make([]domain.AttemptTrace, 0, maxFailoverAttempts)
 	var lastErr *domain.GatewayError
 	retryCount := 0
 
@@ -221,6 +234,14 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		if err != nil {
 			h.log.Error("decrypt channel api key failed", slog.Uint64("channel_id", ch.ID), slog.Any("err", err))
 			lastErr = domain.ErrUpstreamFailure("channel credential decrypt error", err)
+			attempts = append(attempts, domain.AttemptTrace{
+				Attempt:    attempt + 1,
+				ChannelID:  ch.ID,
+				Provider:   ch.ProviderType,
+				Model:      req.Model,
+				StatusCode: http.StatusBadGateway,
+				Error:      "channel credential decrypt error",
+			})
 			retryCount++
 			continue
 		}
@@ -228,6 +249,14 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		adp, err := h.adaptors.Get(ch.ProviderType)
 		if err != nil {
 			lastErr = domain.ErrUpstreamFailure("unsupported channel provider", err)
+			attempts = append(attempts, domain.AttemptTrace{
+				Attempt:    attempt + 1,
+				ChannelID:  ch.ID,
+				Provider:   ch.ProviderType,
+				Model:      req.Model,
+				StatusCode: http.StatusBadGateway,
+				Error:      "unsupported channel provider",
+			})
 			retryCount++
 			continue
 		}
@@ -235,6 +264,14 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		upReq, actualModel, err := adp.BuildRequest(r.Context(), ch, plainKey, &req)
 		if err != nil {
 			lastErr = domain.ErrUpstreamFailure("failed to build upstream request", err)
+			attempts = append(attempts, domain.AttemptTrace{
+				Attempt:    attempt + 1,
+				ChannelID:  ch.ID,
+				Provider:   ch.ProviderType,
+				Model:      actualModel,
+				StatusCode: http.StatusBadGateway,
+				Error:      domain.SanitizeTraceText(err.Error(), 240),
+			})
 			retryCount++
 			continue
 		}
@@ -246,10 +283,28 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		if doErr != nil {
 			h.balancer.ReleaseInflight(ch.ID)
 			if r.Context().Err() != nil {
-				h.cleanupPreResponseAbort(reqID, tenant.ID, key.ID, ch, actualModel, req.Model, req.Stream, reservedQuota, retryCount, reqStart, "client_canceled")
+				attempts = append(attempts, domain.AttemptTrace{
+					Attempt:    attempt + 1,
+					ChannelID:  ch.ID,
+					Provider:   ch.ProviderType,
+					Model:      actualModel,
+					StatusCode: 499,
+					LatencyMs:  int(time.Since(attemptStart).Milliseconds()),
+					Error:      "client_canceled",
+				})
+				h.cleanupPreResponseAbort(reqID, tenant.ID, key.ID, ch, endpoint, actualModel, req.Model, req.Stream, reservedQuota, retryCount, reqStart, "client_canceled", reqSummary, attempts)
 				return
 			}
 			h.balancer.ReportFailure(ch.ID, http.StatusBadGateway, 0, false)
+			attempts = append(attempts, domain.AttemptTrace{
+				Attempt:    attempt + 1,
+				ChannelID:  ch.ID,
+				Provider:   ch.ProviderType,
+				Model:      actualModel,
+				StatusCode: http.StatusBadGateway,
+				LatencyMs:  int(time.Since(attemptStart).Milliseconds()),
+				Error:      domain.SanitizeTraceText(doErr.Error(), 240),
+			})
 			lastErr = domain.ErrUpstreamFailure("upstream request failed", doErr)
 			retryCount++
 			continue
@@ -269,6 +324,16 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 				h.cache.InvalidateRoutes(context.Background())
 			}
 
+			cleanErr := domain.SanitizeTraceText(string(errSnippet), 240)
+			attempts = append(attempts, domain.AttemptTrace{
+				Attempt:    attempt + 1,
+				ChannelID:  ch.ID,
+				Provider:   ch.ProviderType,
+				Model:      actualModel,
+				StatusCode: resp.StatusCode,
+				LatencyMs:  int(time.Since(attemptStart).Milliseconds()),
+				Error:      cleanErr,
+			})
 			lastErr = &domain.GatewayError{
 				HTTPStatus: resp.StatusCode,
 				Type:       "upstream_error",
@@ -280,20 +345,23 @@ func (h *RelayHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		}
 
 		if !req.Stream {
-			h.handleNonStreamSuccess(w, r, resp, adp, ch, tenant, key, mp, req, actualModel, reqID, estPromptTokens, reservedQuota, retryCount, attemptStart, reqStart)
+			h.handleNonStreamSuccess(w, r, resp, adp, ch, tenant, key, mp, req, endpoint, actualModel, reqID, estPromptTokens, reservedQuota, retryCount, attemptStart, reqStart, reqSummary, attempts)
 			return
 		}
 
-		completed, streamErr := h.handleStreamAttempt(w, r, resp, adp, ch, tenant, key, mp, req, actualModel, reqID, estPromptTokens, reservedQuota, retryCount, attemptStart, reqStart)
+		completed, streamErr, attemptTrace := h.handleStreamAttempt(w, r, resp, adp, ch, tenant, key, mp, req, endpoint, actualModel, reqID, estPromptTokens, reservedQuota, retryCount, attempt+1, attemptStart, reqStart, reqSummary, attempts)
 		if completed {
 			return
+		}
+		if attemptTrace != nil {
+			attempts = append(attempts, *attemptTrace)
 		}
 		// Pre-first-byte stream failure allows safe failover to next healthy channel.
 		lastErr = streamErr
 		retryCount++
 	}
 
-	h.finishFailedRequest(w, reqID, tenant.ID, key.ID, req.Model, req.Stream, reservedQuota, retryCount, reqStart, lastErr)
+	h.finishFailedRequest(w, reqID, tenant.ID, key.ID, endpoint, req.Model, req.Stream, reservedQuota, retryCount, reqStart, reqSummary, attempts, lastErr)
 }
 
 func ensureRequestID(w http.ResponseWriter, r *http.Request) string {
@@ -310,26 +378,35 @@ func (h *RelayHandler) admitRequest(
 	r *http.Request,
 	reqID string,
 	reqStart time.Time,
+	endpoint string,
 	model string,
+	reqSummary string,
 	estPromptTokens int,
 	calcReserve func(mp *domain.ModelPricing) int64,
 ) (*admittedRequest, bool) {
 	key, tenant, gErr := h.authenticate(r)
 	if gErr != nil {
+		if h.metrics != nil {
+			h.metrics.IncRejection(gErr.Code)
+		}
 		gErr.WriteJSON(w)
 		return nil, false
 	}
 	if len(key.AllowedModels) > 0 && !slices.Contains(key.AllowedModels, model) {
-		domain.ErrForbidden("model_not_allowed", fmt.Sprintf("model %q is not allowed for this API key", model)).WriteJSON(w)
+		msg := fmt.Sprintf("model %q is not allowed for this API key", model)
+		h.recordRejection(reqID, tenant.ID, key.ID, endpoint, model, reqStart, http.StatusForbidden, "model_not_allowed", msg, reqSummary)
+		domain.ErrForbidden("model_not_allowed", msg).WriteJSON(w)
 		return nil, false
 	}
 
 	if h.quotaMgr == nil {
 		if tenant.AvailableQuota() <= 0 {
+			h.recordRejection(reqID, tenant.ID, key.ID, endpoint, model, reqStart, http.StatusPaymentRequired, "insufficient_quota", "tenant quota exhausted", reqSummary)
 			domain.ErrInsufficientQuota("tenant quota exhausted").WriteJSON(w)
 			return nil, false
 		}
 		if !key.IsUnlimited() && key.UsedQuota >= key.QuotaLimit {
+			h.recordRejection(reqID, tenant.ID, key.ID, endpoint, model, reqStart, http.StatusPaymentRequired, "insufficient_quota", "API key quota limit exhausted", reqSummary)
 			domain.ErrInsufficientQuota("API key quota limit exhausted").WriteJSON(w)
 			return nil, false
 		}
@@ -340,6 +417,7 @@ func (h *RelayHandler) admitRequest(
 	if h.rateLimiter != nil {
 		rlRes, err := h.rateLimiter.Acquire(r.Context(), reqID, tenant, key, estPromptTokens)
 		if err != nil {
+			h.recordRejection(reqID, tenant.ID, key.ID, endpoint, model, reqStart, http.StatusBadGateway, "rate_limit_error", err.Error(), reqSummary)
 			domain.ErrUpstreamFailure("rate limit check error", err).WriteJSON(w)
 			return nil, false
 		}
@@ -347,7 +425,9 @@ func (h *RelayHandler) admitRequest(
 			if rlRes.RetryAfterSec > 0 {
 				w.Header().Set("Retry-After", strconv.Itoa(rlRes.RetryAfterSec))
 			}
-			domain.ErrRateLimited(rlRes.RejectReason, "rate limit exceeded: "+rlRes.RejectReason).WriteJSON(w)
+			msg := "rate limit exceeded: " + rlRes.RejectReason
+			h.recordRejection(reqID, tenant.ID, key.ID, endpoint, model, reqStart, http.StatusTooManyRequests, rlRes.RejectReason, msg, reqSummary)
+			domain.ErrRateLimited(rlRes.RejectReason, msg).WriteJSON(w)
 			return nil, false
 		}
 	}
@@ -369,9 +449,18 @@ func (h *RelayHandler) admitRequest(
 			}
 			var gwErr *domain.GatewayError
 			if errors.As(err, &gwErr) {
+				code := gwErr.Code
+				for _, known := range []string{"TENANT_BUDGET_EXCEEDED", "KEY_BUDGET_EXCEEDED", "TENANT_INSUFFICIENT_QUOTA", "KEY_INSUFFICIENT_QUOTA"} {
+					if strings.Contains(gwErr.Message, known) {
+						code = known
+						break
+					}
+				}
+				h.recordRejection(reqID, tenant.ID, key.ID, endpoint, model, reqStart, gwErr.HTTPStatus, code, gwErr.Message, reqSummary)
 				gwErr.WriteJSON(w)
 				return nil, false
 			}
+			h.recordRejection(reqID, tenant.ID, key.ID, endpoint, model, reqStart, http.StatusPaymentRequired, "insufficient_quota", err.Error(), reqSummary)
 			domain.ErrInsufficientQuota("quota reservation failed").WriteJSON(w)
 			return nil, false
 		}
@@ -388,15 +477,46 @@ func (h *RelayHandler) admitRequest(
 	}, true
 }
 
+func (h *RelayHandler) recordRejection(
+	reqID string,
+	tenantID, keyID uint64,
+	endpoint, model string,
+	reqStart time.Time,
+	statusCode int,
+	errCode, errDetail, reqSummary string,
+) {
+	if h.metrics != nil {
+		h.metrics.IncRejection(errCode)
+	}
+	h.emitUsageEvent(domain.UsageSettledEvent{
+		RequestID:      reqID,
+		TenantID:       tenantID,
+		APIKeyID:       keyID,
+		Endpoint:       endpoint,
+		RequestedModel: model,
+		ActualModel:    model,
+		StatusCode:     statusCode,
+		CostQuota:      0,
+		TotalLatencyMs: int(time.Since(reqStart).Milliseconds()),
+		FinishStatus:   "rejected",
+		ErrorCode:      errCode,
+		ErrorDetail:    domain.SanitizeTraceText(errDetail, 480),
+		RequestSummary: reqSummary,
+		CreatedAt:      time.Now().UTC(),
+	})
+}
+
 func (h *RelayHandler) finishFailedRequest(
 	w http.ResponseWriter,
 	reqID string,
 	tenantID, keyID uint64,
-	model string,
+	endpoint, model string,
 	isStream bool,
 	reservedQuota int64,
 	retryCount int,
 	reqStart time.Time,
+	reqSummary string,
+	attempts []domain.AttemptTrace,
 	lastErr *domain.GatewayError,
 ) {
 	if h.quotaMgr != nil {
@@ -412,6 +532,7 @@ func (h *RelayHandler) finishFailedRequest(
 		RequestID:      reqID,
 		TenantID:       tenantID,
 		APIKeyID:       keyID,
+		Endpoint:       endpoint,
 		RequestedModel: model,
 		ActualModel:    model,
 		IsStream:       isStream,
@@ -421,6 +542,9 @@ func (h *RelayHandler) finishFailedRequest(
 		RetryCount:     retryCount,
 		FinishStatus:   "upstream_error",
 		ErrorCode:      lastErr.Code,
+		ErrorDetail:    domain.SanitizeTraceText(lastErr.Message, 480),
+		RequestSummary: reqSummary,
+		Attempts:       attempts,
 		CreatedAt:      time.Now().UTC(),
 	})
 	lastErr.WriteJSON(w)
@@ -436,6 +560,7 @@ func (h *RelayHandler) handleNonStreamSuccess(
 	key *domain.APIKey,
 	mp *domain.ModelPricing,
 	req domain.ChatCompletionRequest,
+	endpoint string,
 	actualModel string,
 	reqID string,
 	estPromptTokens int,
@@ -443,6 +568,8 @@ func (h *RelayHandler) handleNonStreamSuccess(
 	retryCount int,
 	attemptStart time.Time,
 	reqStart time.Time,
+	reqSummary string,
+	attempts []domain.AttemptTrace,
 ) {
 	defer h.balancer.ReleaseInflight(ch.ID)
 	defer resp.Body.Close()
@@ -457,6 +584,36 @@ func (h *RelayHandler) handleNonStreamSuccess(
 		if h.rateLimiter != nil {
 			_ = h.rateLimiter.Complete(context.Background(), reqID, tenant.ID, key.ID, 0)
 		}
+		attempts = append(attempts, domain.AttemptTrace{
+			Attempt:    len(attempts) + 1,
+			ChannelID:  ch.ID,
+			Provider:   ch.ProviderType,
+			Model:      actualModel,
+			StatusCode: http.StatusBadGateway,
+			LatencyMs:  ttftMs,
+			Error:      domain.SanitizeTraceText(err.Error(), 240),
+		})
+		h.emitUsageEvent(domain.UsageSettledEvent{
+			RequestID:      reqID,
+			TenantID:       tenant.ID,
+			APIKeyID:       key.ID,
+			Endpoint:       endpoint,
+			ChannelID:      ch.ID,
+			ProviderType:   ch.ProviderType,
+			RequestedModel: req.Model,
+			ActualModel:    actualModel,
+			StatusCode:     http.StatusBadGateway,
+			ReservedQuota:  reservedQuota,
+			TTFTMs:         ttftMs,
+			TotalLatencyMs: int(time.Since(reqStart).Milliseconds()),
+			RetryCount:     retryCount,
+			FinishStatus:   "upstream_error",
+			ErrorCode:      "parse_error",
+			ErrorDetail:    domain.SanitizeTraceText(err.Error(), 480),
+			RequestSummary: reqSummary,
+			Attempts:       attempts,
+			CreatedAt:      time.Now().UTC(),
+		})
 		domain.ErrUpstreamFailure("failed to parse upstream response", err).WriteJSON(w)
 		return
 	}
@@ -490,10 +647,19 @@ func (h *RelayHandler) handleNonStreamSuccess(
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	setFluxGateTelemetryHeaders(w, ch, ttftMs, retryCount, reservedQuota)
 
+	attempts = append(attempts, domain.AttemptTrace{
+		Attempt:    len(attempts) + 1,
+		ChannelID:  ch.ID,
+		Provider:   ch.ProviderType,
+		Model:      actualModel,
+		StatusCode: http.StatusOK,
+		LatencyMs:  ttftMs,
+	})
 	h.emitUsageEvent(domain.UsageSettledEvent{
 		RequestID:        reqID,
 		TenantID:         tenant.ID,
 		APIKeyID:         key.ID,
+		Endpoint:         endpoint,
 		ChannelID:        ch.ID,
 		ProviderType:     ch.ProviderType,
 		RequestedModel:   req.Model,
@@ -508,6 +674,9 @@ func (h *RelayHandler) handleNonStreamSuccess(
 		TotalLatencyMs:   int(time.Since(reqStart).Milliseconds()),
 		RetryCount:       retryCount,
 		FinishStatus:     "ok",
+		RequestSummary:   reqSummary,
+		ResponseSummary:  summarizeChatResponse(parsed),
+		Attempts:         attempts,
 		CreatedAt:        time.Now().UTC(),
 	})
 
@@ -525,20 +694,24 @@ func (h *RelayHandler) handleStreamAttempt(
 	key *domain.APIKey,
 	mp *domain.ModelPricing,
 	req domain.ChatCompletionRequest,
+	endpoint string,
 	actualModel string,
 	reqID string,
 	estPromptTokens int,
 	reservedQuota int64,
 	retryCount int,
+	attemptNum int,
 	attemptStart time.Time,
 	reqStart time.Time,
-) (bool, *domain.GatewayError) {
+	reqSummary string,
+	attempts []domain.AttemptTrace,
+) (bool, *domain.GatewayError, *domain.AttemptTrace) {
 	defer h.balancer.ReleaseInflight(ch.ID)
 	defer resp.Body.Close()
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		return true, domain.ErrUpstreamFailure("streaming unsupported by response writer", nil)
+		return true, domain.ErrUpstreamFailure("streaming unsupported by response writer", nil), nil
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -555,6 +728,9 @@ func (h *RelayHandler) handleStreamAttempt(
 		sawUsageChunk     bool
 		finishStatus      = "ok"
 		errorCode         string
+		errorDetail       string
+		streamPreview     strings.Builder
+		sawToolName       string
 	)
 
 	for scanner.Scan() {
@@ -562,10 +738,19 @@ func (h *RelayHandler) handleStreamAttempt(
 		if err != nil {
 			if !firstChunkFlushed {
 				h.balancer.ReportFailure(ch.ID, http.StatusBadGateway, 0, false)
-				return false, domain.ErrUpstreamFailure("upstream stream parse error before first chunk", err)
+				return false, domain.ErrUpstreamFailure("upstream stream parse error before first chunk", err), &domain.AttemptTrace{
+					Attempt:    attemptNum,
+					ChannelID:  ch.ID,
+					Provider:   ch.ProviderType,
+					Model:      actualModel,
+					StatusCode: http.StatusBadGateway,
+					LatencyMs:  int(time.Since(attemptStart).Milliseconds()),
+					Error:      domain.SanitizeTraceText(err.Error(), 240),
+				}
 			}
 			finishStatus = "upstream_error"
 			errorCode = "stream_parse_error"
+			errorDetail = domain.SanitizeTraceText(err.Error(), 480)
 			writeSSEErrorFrame(w, err.Error())
 			flusher.Flush()
 			break
@@ -589,6 +774,16 @@ func (h *RelayHandler) handleStreamAttempt(
 		}
 		if ev.DeltaText != "" {
 			deltaTextRunes += utf8.RuneCountInString(ev.DeltaText)
+			if streamPreview.Len() < 600 {
+				streamPreview.WriteString(ev.DeltaText)
+			}
+		}
+		if ev.Chunk != nil && len(ev.Chunk.Choices) > 0 {
+			for _, tc := range ev.Chunk.Choices[0].Delta.ToolCalls {
+				if tc.Function.Name != "" && sawToolName == "" {
+					sawToolName = tc.Function.Name
+				}
+			}
 		}
 		if ev.Done {
 			break
@@ -614,17 +809,40 @@ func (h *RelayHandler) handleStreamAttempt(
 	if !firstChunkFlushed {
 		h.balancer.ReportFailure(ch.ID, http.StatusBadGateway, 0, false)
 		if r.Context().Err() != nil {
-			h.cleanupPreResponseAbort(reqID, tenant.ID, key.ID, ch, actualModel, req.Model, req.Stream, reservedQuota, retryCount, reqStart, "client_canceled")
-			return true, nil
+			attempts = append(attempts, domain.AttemptTrace{
+				Attempt:    attemptNum,
+				ChannelID:  ch.ID,
+				Provider:   ch.ProviderType,
+				Model:      actualModel,
+				StatusCode: 499,
+				LatencyMs:  int(time.Since(attemptStart).Milliseconds()),
+				Error:      "client_canceled",
+			})
+			h.cleanupPreResponseAbort(reqID, tenant.ID, key.ID, ch, endpoint, actualModel, req.Model, req.Stream, reservedQuota, retryCount, reqStart, "client_canceled", reqSummary, attempts)
+			return true, nil, nil
 		}
-		return false, domain.ErrUpstreamFailure("upstream closed stream before first chunk", scanErr)
+		errMsg := "upstream closed stream before first chunk"
+		if scanErr != nil {
+			errMsg = scanErr.Error()
+		}
+		return false, domain.ErrUpstreamFailure("upstream closed stream before first chunk", scanErr), &domain.AttemptTrace{
+			Attempt:    attemptNum,
+			ChannelID:  ch.ID,
+			Provider:   ch.ProviderType,
+			Model:      actualModel,
+			StatusCode: http.StatusBadGateway,
+			LatencyMs:  int(time.Since(attemptStart).Milliseconds()),
+			Error:      domain.SanitizeTraceText(errMsg, 240),
+		}
 	}
 
 	if r.Context().Err() != nil {
 		finishStatus = "client_canceled"
+		errorCode = "client_canceled"
 	} else if scanErr != nil {
 		finishStatus = "upstream_error"
 		errorCode = "upstream_stream_interrupted"
+		errorDetail = domain.SanitizeTraceText(scanErr.Error(), 480)
 		writeSSEErrorFrame(w, "upstream stream interrupted")
 		flusher.Flush()
 	}
@@ -660,10 +878,25 @@ func (h *RelayHandler) handleStreamAttempt(
 		statusCode = 499
 	}
 
+	respSummary := streamPreview.String()
+	if sawToolName != "" {
+		respSummary = "[tool_call: " + sawToolName + "] " + respSummary
+	}
+	attempts = append(attempts, domain.AttemptTrace{
+		Attempt:    attemptNum,
+		ChannelID:  ch.ID,
+		Provider:   ch.ProviderType,
+		Model:      actualModel,
+		StatusCode: statusCode,
+		LatencyMs:  int(time.Since(attemptStart).Milliseconds()),
+		Error:      errorCode,
+	})
+
 	h.emitUsageEvent(domain.UsageSettledEvent{
 		RequestID:        reqID,
 		TenantID:         tenant.ID,
 		APIKeyID:         key.ID,
+		Endpoint:         endpoint,
 		ChannelID:        ch.ID,
 		ProviderType:     ch.ProviderType,
 		RequestedModel:   req.Model,
@@ -679,6 +912,10 @@ func (h *RelayHandler) handleStreamAttempt(
 		RetryCount:       retryCount,
 		FinishStatus:     finishStatus,
 		ErrorCode:        errorCode,
+		ErrorDetail:      errorDetail,
+		RequestSummary:   reqSummary,
+		ResponseSummary:  domain.SanitizeTraceText(respSummary, 480),
+		Attempts:         attempts,
 		CreatedAt:        time.Now().UTC(),
 	})
 
@@ -700,13 +937,14 @@ func (h *RelayHandler) handleStreamAttempt(
 		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 		flusher.Flush()
 	}
-	return true, nil
+	return true, nil, nil
 }
 
 func (h *RelayHandler) cleanupPreResponseAbort(
 	reqID string,
 	tenantID, keyID uint64,
 	ch *domain.Channel,
+	endpoint string,
 	actualModel string,
 	reqModel string,
 	isStream bool,
@@ -714,6 +952,8 @@ func (h *RelayHandler) cleanupPreResponseAbort(
 	retryCount int,
 	reqStart time.Time,
 	finishStatus string,
+	reqSummary string,
+	attempts []domain.AttemptTrace,
 ) {
 	if h.quotaMgr != nil {
 		_ = h.quotaMgr.Release(context.Background(), reqID, tenantID, keyID)
@@ -725,6 +965,7 @@ func (h *RelayHandler) cleanupPreResponseAbort(
 		RequestID:      reqID,
 		TenantID:       tenantID,
 		APIKeyID:       keyID,
+		Endpoint:       endpoint,
 		ChannelID:      ch.ID,
 		ProviderType:   ch.ProviderType,
 		RequestedModel: reqModel,
@@ -735,17 +976,84 @@ func (h *RelayHandler) cleanupPreResponseAbort(
 		TotalLatencyMs: int(time.Since(reqStart).Milliseconds()),
 		RetryCount:     retryCount,
 		FinishStatus:   finishStatus,
+		ErrorCode:      finishStatus,
+		RequestSummary: reqSummary,
+		Attempts:       attempts,
 		CreatedAt:      time.Now().UTC(),
 	})
 }
 
 func (h *RelayHandler) emitUsageEvent(ev domain.UsageSettledEvent) {
+	if h.metrics != nil {
+		h.metrics.ObserveUsageEvent(ev)
+	}
 	if h.sink == nil {
 		return
 	}
 	if err := h.sink.Publish(context.Background(), &ev); err != nil {
 		h.log.Warn("failed to publish usage event", slog.String("request_id", ev.RequestID), slog.Any("err", err))
 	}
+}
+
+func summarizeChatRequest(req *domain.ChatCompletionRequest) string {
+	if req == nil || len(req.Messages) == 0 {
+		return ""
+	}
+	var lastText string
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		m := req.Messages[i]
+		if len(m.ContentParts) > 0 {
+			var sb strings.Builder
+			for _, p := range m.ContentParts {
+				if p.Type == "text" && p.Text != "" {
+					sb.WriteString(p.Text)
+				} else if p.Type == "image_url" {
+					sb.WriteString(" [image]")
+				}
+			}
+			lastText = sb.String()
+		} else if m.Content != "" {
+			lastText = m.Content
+		} else if len(m.ToolCalls) > 0 {
+			lastText = "[assistant tool_calls]"
+		}
+		if lastText != "" {
+			break
+		}
+	}
+	var prefix string
+	if len(req.Tools) > 0 {
+		prefix = fmt.Sprintf("[msgs=%d,tools=%d] ", len(req.Messages), len(req.Tools))
+	} else if len(req.Messages) > 1 {
+		prefix = fmt.Sprintf("[msgs=%d] ", len(req.Messages))
+	}
+	return domain.SanitizeTraceText(prefix+lastText, 480)
+}
+
+func summarizeChatResponse(resp *domain.ChatCompletionResponse) string {
+	if resp == nil || len(resp.Choices) == 0 {
+		return ""
+	}
+	msg := resp.Choices[0].Message
+	var parts []string
+	if msg.ReasoningContent != "" {
+		parts = append(parts, "[thinking] "+msg.ReasoningContent)
+	}
+	if len(msg.ToolCalls) > 0 {
+		names := make([]string, 0, len(msg.ToolCalls))
+		for _, tc := range msg.ToolCalls {
+			if tc.Function.Name != "" {
+				names = append(names, tc.Function.Name)
+			}
+		}
+		if len(names) > 0 {
+			parts = append(parts, "[tool_calls: "+strings.Join(names, ",")+"]")
+		}
+	}
+	if msg.Content != "" {
+		parts = append(parts, msg.Content)
+	}
+	return domain.SanitizeTraceText(strings.Join(parts, " "), 480)
 }
 
 func setFluxGateTelemetryHeaders(w http.ResponseWriter, ch *domain.Channel, ttftMs, retryCount int, reservedQuota int64) {

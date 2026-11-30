@@ -16,12 +16,14 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/xukunming/fluxgate/internal/adaptor"
+	"github.com/xukunming/fluxgate/internal/alert"
 	"github.com/xukunming/fluxgate/internal/balancer"
 	"github.com/xukunming/fluxgate/internal/billing"
 	"github.com/xukunming/fluxgate/internal/cache"
 	"github.com/xukunming/fluxgate/internal/config"
 	"github.com/xukunming/fluxgate/internal/control"
 	"github.com/xukunming/fluxgate/internal/domain"
+	"github.com/xukunming/fluxgate/internal/observability"
 	"github.com/xukunming/fluxgate/internal/pkg/crypto"
 	"github.com/xukunming/fluxgate/internal/pkg/idgen"
 	"github.com/xukunming/fluxgate/internal/pkg/logger"
@@ -48,6 +50,7 @@ type App struct {
 	ChannelRepo domain.ChannelRepo
 	LedgerRepo  domain.LedgerRepo
 	PricingRepo domain.ModelPricingRepo
+	AlertRepo   domain.AlertRepo
 
 	Cache       *cache.Manager
 	RateLimiter *ratelimit.Limiter
@@ -55,6 +58,8 @@ type App struct {
 	Reconciler  *quota.Reconciler
 	Balancer    *balancer.Router
 	Adaptors    *adaptor.Registry
+	Metrics     *observability.Registry
+	AlertEngine *alert.Engine
 	Sink        domain.UsageEventSink
 	Relay       *proxy.RelayHandler
 	Control     *control.Handler
@@ -92,6 +97,7 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 		app.ChannelRepo = mem.ChannelRepo()
 		app.LedgerRepo = mem.LedgerRepo()
 		app.PricingRepo = mem.PricingRepo()
+		app.AlertRepo = mem.AlertRepo()
 
 		pipe, err := billing.NewEmbeddedPipeline(
 			app.LedgerRepo,
@@ -138,6 +144,7 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 		app.ChannelRepo = st.ChannelRepo()
 		app.LedgerRepo = st.LedgerRepo()
 		app.PricingRepo = st.PricingRepo()
+		app.AlertRepo = st.AlertRepo()
 
 		if len(cfg.Kafka.Brokers) > 0 {
 			kp, err := billing.NewKafkaPipeline(
@@ -191,9 +198,35 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 		_ = app.Close()
 		return nil, err
 	}
+	app.Metrics = observability.NewRegistry()
+	app.Metrics.SetChannelStatsFn(func(c context.Context) ([]observability.ChannelMetricSnapshot, error) {
+		rt, err := app.Balancer.RuntimeStats(c)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]observability.ChannelMetricSnapshot, 0, len(rt))
+		for _, st := range rt {
+			out = append(out, observability.ChannelMetricSnapshot{
+				ChannelID:    st.ChannelID,
+				Name:         st.Name,
+				ProviderType: st.ProviderType,
+				Inflight:     st.Inflight,
+				EWMATTFTMs:   st.EWMATTFTMs,
+				EWMATPOTMs:   st.EWMATPOTMs,
+				BreakerState: st.BreakerState,
+				Healthy:      st.BreakerState == "closed",
+			})
+		}
+		return out, nil
+	})
+
 	app.Relay = proxy.NewRelayHandler(app.Cache, app.Balancer, app.Adaptors, app.ChannelRepo, app.Sink, aesKey, log)
 	app.Relay.SetRateLimiter(app.RateLimiter)
 	app.Relay.SetQuotaManager(app.QuotaMgr)
+	app.Relay.SetMetrics(app.Metrics)
+
+	app.AlertEngine = alert.NewEngine(app.AlertRepo, app.TenantRepo, app.LedgerRepo, app.Balancer, app.QuotaMgr, app.Redis, app.Metrics, log)
+	app.AlertEngine.Start(ctx, 15*time.Second)
 
 	app.Control = control.NewHandler(
 		cfg,
@@ -207,10 +240,12 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 		aesKey,
 	)
 	app.Control.SetPricingRepo(app.PricingRepo)
+	app.Control.SetAlertSubsystem(app.AlertRepo, app.AlertEngine)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", app.handleHealthz)
 	mux.HandleFunc("GET /readyz", app.handleReadyz)
+	mux.Handle("GET /metrics", app.Metrics)
 	mux.HandleFunc("GET /v1/models", app.Relay.HandleModels)
 	mux.HandleFunc("POST /v1/chat/completions", app.Relay.HandleChatCompletions)
 	mux.HandleFunc("POST /v1/embeddings", app.Relay.HandleEmbeddings)

@@ -6,7 +6,9 @@ import { usePathname, useRouter } from "next/navigation";
 import clsx from "clsx";
 import {
   Activity,
+  BellRing,
   Cpu,
+  FileSearch,
   KeyRound,
   LogOut,
   Network,
@@ -17,10 +19,12 @@ import { clearAdminToken, fetchHealth, getAdminToken } from "@/lib/api";
 import type { HealthStatus } from "@/lib/types";
 
 const NAV_ITEMS = [
-  { href: "/dashboard", label: "可观测大盘", sub: "吞吐指标 · 审计日志", icon: Activity },
-  { href: "/channels", label: "上游渠道与熔断", sub: "EWMA · P2C · 三级熔断", icon: Network },
-  { href: "/tenants", label: "租户与配额账本", sub: "密钥签发 · 预冻对账", icon: KeyRound },
-  { href: "/playground", label: "流式演练场", sub: "SSE 实时遥测", icon: TerminalSquare },
+  { href: "/dashboard", label: "可观测大盘", sub: "吞吐指标 · 延迟分布", icon: Activity },
+  { href: "/logs", label: "调用日志与排障", sub: "全链路追踪 · 重试回放", icon: FileSearch },
+  { href: "/alerts", label: "监控与告警中心", sub: "Prometheus · Webhook", icon: BellRing },
+  { href: "/channels", label: "上游渠道与熔断", sub: "EWMA · P2C · 模型定价", icon: Network },
+  { href: "/tenants", label: "租户与配额账本", sub: "密钥 · 周期预算自动清零", icon: KeyRound },
+  { href: "/playground", label: "流式演练场", sub: "多协议实时遥测", icon: TerminalSquare },
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {

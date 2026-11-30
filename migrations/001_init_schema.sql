@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS usage_logs (
     request_id         VARCHAR(36)     NOT NULL COMMENT 'UUIDv7',
     tenant_id          BIGINT UNSIGNED NOT NULL,
     api_key_id         BIGINT UNSIGNED NOT NULL,
+    endpoint           VARCHAR(64)     NOT NULL DEFAULT '/v1/chat/completions' COMMENT '请求入口路径',
     channel_id         BIGINT UNSIGNED NOT NULL,
     provider_type      VARCHAR(32)     NOT NULL,
     requested_model    VARCHAR(64)     NOT NULL,
@@ -110,8 +111,12 @@ CREATE TABLE IF NOT EXISTS usage_logs (
     ttft_ms            INT             NOT NULL DEFAULT 0 COMMENT '首Token耗时(ms)',
     total_latency_ms   INT             NOT NULL DEFAULT 0 COMMENT '端到端总耗时(ms)',
     retry_count        TINYINT         NOT NULL DEFAULT 0,
-    finish_status      VARCHAR(32)     NOT NULL COMMENT 'ok|client_canceled|upstream_error|reconciled',
+    finish_status      VARCHAR(32)     NOT NULL COMMENT 'ok|client_canceled|upstream_error|rejected|reconciled',
     error_code         VARCHAR(64)     NOT NULL DEFAULT '',
+    error_detail       VARCHAR(1024)   NOT NULL DEFAULT '' COMMENT '脱敏错误详情',
+    request_summary    VARCHAR(1024)   NOT NULL DEFAULT '' COMMENT '脱敏请求摘要',
+    response_summary   VARCHAR(1024)   NOT NULL DEFAULT '' COMMENT '脱敏响应摘要',
+    attempts_json      JSON            NULL COMMENT '上游多渠道重试与故障转移轨迹',
     created_at         DATETIME(3)     NOT NULL,
     UNIQUE KEY uk_request_id (request_id),
     KEY idx_created_at (created_at),
@@ -142,6 +147,42 @@ INSERT IGNORE INTO model_pricings (model, model_type, input_micro_per_1k, output
 ('claude-3-5-sonnet',      'chat',      1500, 7500, 150, 0, 1),
 ('text-embedding-3-small', 'embedding', 10,   0,    10,  0, 1),
 ('bge-reranker-v2-m3',     'rerank',    25,   0,    25,  0, 1);
+
+-- 8. 主动告警规则与历史事件表 (Stage 7B)
+CREATE TABLE IF NOT EXISTS alert_rules (
+    id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    name            VARCHAR(128)    NOT NULL COMMENT '告警规则名称',
+    rule_type       VARCHAR(32)     NOT NULL COMMENT 'breaker_open | error_rate | budget_threshold',
+    threshold_value INT             NOT NULL DEFAULT 1 COMMENT '阈值',
+    cooldown_sec    INT             NOT NULL DEFAULT 300 COMMENT '冷却秒数',
+    webhook_type    VARCHAR(32)     NOT NULL DEFAULT 'generic' COMMENT 'feishu | dingtalk | wecom | generic',
+    webhook_url     VARCHAR(512)    NOT NULL DEFAULT '' COMMENT 'Webhook地址',
+    enabled         TINYINT(1)      NOT NULL DEFAULT 1,
+    created_at      DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    updated_at      DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    KEY idx_rule_type_enabled (rule_type, enabled)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT IGNORE INTO alert_rules (id, name, rule_type, threshold_value, cooldown_sec, webhook_type, webhook_url, enabled) VALUES
+(1, '渠道熔断与限流隔离告警',   'breaker_open',     1,  300, 'feishu',  '', 1),
+(2, '全局上游 5xx 错误率告警',  'error_rate',       20, 300, 'generic', '', 1),
+(3, '租户配额或周期预算超 80% 预警', 'budget_threshold', 80, 600, 'feishu',  '', 1);
+
+CREATE TABLE IF NOT EXISTS alert_events (
+    id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    rule_id         BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    rule_name       VARCHAR(128)    NOT NULL DEFAULT '',
+    rule_type       VARCHAR(32)     NOT NULL,
+    severity        VARCHAR(16)     NOT NULL DEFAULT 'warning',
+    dedup_key       VARCHAR(128)    NOT NULL DEFAULT '',
+    title           VARCHAR(255)    NOT NULL,
+    message         VARCHAR(2048)   NOT NULL,
+    webhook_status  VARCHAR(32)     NOT NULL DEFAULT 'skipped',
+    webhook_error   VARCHAR(512)    NOT NULL DEFAULT '',
+    created_at      DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    KEY idx_alert_created (created_at),
+    KEY idx_alert_rule_created (rule_id, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Idempotent seed: default workspace (100 USD = 50,000,000 micro_quota)
 INSERT IGNORE INTO tenants (id, name, tier_group, status, total_quota, used_quota, rpm_limit, tpm_limit, max_inflight)

@@ -114,3 +114,13 @@ type ModelPricingRepo interface {
 	Upsert(ctx context.Context, p *ModelPricing) error
 	Delete(ctx context.Context, id uint64) error
 }
+
+// AlertRepo manages persisted alerting rules and emitted alert events.
+type AlertRepo interface {
+	ListRules(ctx context.Context) ([]AlertRule, error)
+	GetRuleByID(ctx context.Context, id uint64) (*AlertRule, error)
+	SaveRule(ctx context.Context, r *AlertRule) error
+	DeleteRule(ctx context.Context, id uint64) error
+	CreateEvent(ctx context.Context, ev *AlertEvent) error
+	ListEvents(ctx context.Context, limit int) ([]AlertEvent, error)
+}
