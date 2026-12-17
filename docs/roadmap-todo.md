@@ -53,3 +53,54 @@ FluxGate 的系统管理员（Admin）角色等同于**企业内部架构平台�
 | **Stage 7A** | 跨实例分布式熔断同步（Redis + Pub/Sub）+ 租户/Key 按日/月周期预算自动重置 | 🚧 本次交付 |
 | **Stage 7B** | 全链路排障轨迹日志（`/logs` 详情抽屉）+ Prometheus `/metrics` + 飞书/钉钉/Webhook 告警中心（`/alerts`） | 📋 下一迭代 |
 | **Stage 7C** | 原生 `POST /v1/messages` 入口（Claude Code CLI 支持）+ 生图 `/v1/images/generations` + 语音 TTS/STT 端点 | 📋 后续迭代 |
+
+---
+
+## 4. 生产加固与架构审计待办清单（P0 / P1 Production Hardening）
+
+> 基于 2026-12-17 上线 GCP 东京生产环境（HTTPS + Kafka + CI/CD）后的全链路源码审计整理。按真实线上风险与性价比分为两个 P0 与一个 P1 阶段推进。
+
+### P0-1：公网安全封口（Security Hardening）✅ 已完成
+
+- [x] **收口公网 `/metrics` 暴露**
+  - **现状**：`internal/server/http.go` 直接注册无鉴权 `GET /metrics`，且 `deployments/Caddyfile` 将 `/metrics` 对公网放行，导致渠道名称、实时并发与错误率可被任意访问。
+  - **改造**：新增受 JWT 保护的 `GET /api/admin/metrics/prometheus` 供控制台拉取；生产模式下 `/metrics` 强制校验 `FLUXGATE_METRICS_TOKEN` 或管理员 JWT；从 `deployments/Caddyfile` 公网 `@backend` 路径中移除 `/metrics`。
+- [x] **管理面登录防爆破与安全比对**
+  - **现状**：`internal/control/handler.go` 中 `POST /api/admin/auth/login` 使用明文 `!=` 比对密码且无登录限流/退避。
+  - **改造**：改用 `crypto/subtle.ConstantTimeCompare`；增加基于客户端 IP（识别 Caddy `X-Forwarded-For`）的登录失败滑动窗口限流（5 分钟 10 次失败触发 `429` + `Retry-After`）。
+- [x] **收紧管理面 CORS 策略**
+  - **现状**：`internal/server/http.go` 的 `corsMiddleware` 对全站（含 `/api/admin/*`）返回 `Access-Control-Allow-Origin: *`。
+  - **改造**：数据面 `/v1/*` 保留跨域支持；生产模式管理面 `/api/admin/*` 与 `/metrics` 仅允许同源或 `FLUXGATE_ADMIN_CORS_ORIGINS` 白名单 Origin（附 `Vary: Origin`）。
+- [x] **管理面出站探测 SSRF 防护**
+  - **现状**：渠道测试（`/test`）、模型预览（`/fetch-models-preview`）及告警 Webhook 回调直接请求用户输入的 URL，未拦截云元数据地址（`169.254.169.254`）与内网网段。
+  - **改造**：新增 `internal/pkg/netguard` 并在控制面与告警引擎的 `http.Client` 注入安全 `DialContext` 与重定向检查，始终拦截 `169.254.0.0/16` 与云元数据域名，生产模式拦截内网/回环网段并支持 `FLUXGATE_OUTBOUND_ALLOW_HOSTS` 白名单。
+
+### P0-2：核心代理与配额止血（Proxy & Quota Correctness）✅ 已完成
+
+- [x] **放宽上游首包超时，适配慢推理模型**
+  - **现状**：`internal/proxy/relay.go` 的 `http.Transport.ResponseHeaderTimeout` 硬编码为 `30s`，慢首字推理模型（DeepSeek-R1 / o1 等）会被误杀 `502` 并触发 3 次重试导致三倍上游计费。
+  - **改造**：默认 `ResponseHeaderTimeout` 放宽至 `180s`（支持 `FLUXGATE_UPSTREAM_HEADER_TIMEOUT_SEC` 配置），并在流式读取阶段新增帧间空闲超时 `idleTimeoutReader`（默认 `45s`，支持 `FLUXGATE_STREAM_IDLE_TIMEOUT_SEC`）。
+- [x] **严格区分重试错误边界（客户端 4xx 绝不重试）**
+  - **现状**：`internal/proxy/relay.go` 在上游返回 `StatusCode >= 400` 时无差别换渠道重试最多 3 次。
+  - **改造**：抽离 `isRetryableUpstreamStatus` 统一应用于对话、向量/精排与多模态代理，`400 / 403 / 404 / 422` 立即透传返回且不污染熔断器；仅对 `401 / 402 / 408 / 429 / 5xx` 及网络故障在首字节发出前故障转移。
+- [x] **隔离非流式耗时，停止污染 `ewmaTTFT` 与 L3 熔断**
+  - **现状**：`internal/proxy/relay.go` 中 `handleNonStreamSuccess` 将整条非流式请求总耗时直接作为 `ttftMs` 传入 `balancer.ReportSuccess`，导致长文本非流式请求超过 `SlowTTFTMs (8000ms)` 误触发 L3 熔断。
+  - **改造**：非流式对话、文生图与语音转文字保持原生透传，上报 `ReportSuccess` 时传 `ttftMs = 0`，不再以总耗时污染 `ewmaTTFT` 与慢首字熔断窗口。
+- [x] **修复预扣折扣传参并增加按余额动态封顶 `max_tokens`**
+  - **现状**：`internal/proxy/relay.go` 调用 `EstimateReserveQuota` 时传入空 `tierGroup`；客户端未传 `max_tokens` 时仅按 `4096` 输出 Token 预扣，长推理输出可击穿余额扣成负数。
+  - **改造**：统一传入真实 `tenant.TierGroup` 计算折扣预扣；新增 `MaxAffordableCompletionTokens` 与 `EffectiveAvailableQuota`，当请求未指定 `max_tokens` 时按租户/Key 实时可用余额动态封顶上游 `max_tokens`，兼顾低余额正常放行与防超卖。
+
+### P1：分布式高可用与工程演进（Resilience & Maintainability）
+
+- [ ] **熔断器拆分为双层故障域（Credential/Channel 级 vs Model 级）**
+  - **设计**：凭据/账户级错误（`401 / 402`）继续触发整条 `Credential / Channel` 硬熔断；模型级限流与异常（`429 / 5xx / Slow TTFT`）细化为 `(Channel, Model)` 维度隔离，防止单模型异常连坐同渠道健康模型。
+- [ ] **长流分段续租（`ExtendReserve`）与租约续命**
+  - **设计**：新增 `scripts/lua/quota_extend.lua`，对超长流按块增量追加冻结押金并顺延 `inflight` 租约 TTL；续租失败时主动断开上下游并按已转发估算量结算，彻底消除超长流并发透支与 5 分钟误判孤儿流问题。
+- [ ] **修复 `SyncAPIKeyLimit` 覆写冻结余额与 Reconciler 并发选主**
+  - **设计**：`internal/quota/manager.go` 中调整 Key 限额时必须扣除当前 `frozen` 余额（采用差量调整而非绝对值覆写）；`internal/quota/reconciler.go` 增加基于 Redis 的分布式锁避免多节点重复扫描，并将孤儿释放写入独立对账表/事件而非抢占 `usage_logs.uk_request_id`。
+- [ ] **Redis 异常恢复窗口的分级降级 + 定时账单对账自愈**
+  - **设计**：保留 Redis AOF（`everysec`）保证高可用不整站停服；当检测到 Redis 重建哨兵丢失且 Kafka 存在消费 Lag 时，按租户安全水位线（`MySQL_avail` 对比积压期最大漏算敞口）分级处理——余额充裕租户直接全速放行，高危边缘租户临时降级（压低单次 `max_tokens` 上限 + 限制并发 `max_inflight = 1` 或短时 `503`），再通过后台定时对账核销 `quota_ledger` 与 Redis 差额。
+- [ ] **优雅停机排干 WAL 与数据库迁移自动化**
+  - **设计**：`KafkaPipeline.Close()` 增加超时内排干本地 WAL 与消费位点提交；适当延长 HTTP 优雅停机宽限期以保护活跃 SSE 流；引入 `schema_migrations` 版本表与启动/部署前自动幂等迁移命令。
+- [ ] **拆分超大单文件，降低维护复杂度**
+  - **设计**：按职责拆分 `internal/proxy/relay.go`（鉴权准入 / 重试调度 / 流式转发 / 非流式转发）、`internal/control/handler.go`（按资源分文件）及 `web/src/lib/api.ts`。

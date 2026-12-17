@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -24,7 +25,57 @@ import (
 	"github.com/xukunming/fluxgate/internal/pkg/logger"
 )
 
-const maxFailoverAttempts = 3
+const (
+	maxFailoverAttempts       = 3
+	defaultUpstreamHeaderWait = 180 * time.Second
+	defaultStreamIdleWait     = 45 * time.Second
+	minClampedOutputTokens    = 32
+	unboundedSafetyCeiling    = 16384
+)
+
+type effectiveQuotaReader interface {
+	EffectiveAvailableQuota(ctx context.Context, tenant *domain.Tenant, key *domain.APIKey) int64
+}
+
+// isRetryableUpstreamStatus returns true only for channel/transient failures that merit failover.
+// Client-side errors (400, 403, 404, 422, etc.) are returned directly without retrying other channels.
+func isRetryableUpstreamStatus(statusCode int) bool {
+	switch statusCode {
+	case http.StatusUnauthorized,
+		http.StatusPaymentRequired,
+		http.StatusRequestTimeout,
+		http.StatusTooManyRequests:
+		return true
+	default:
+		return statusCode >= 500
+	}
+}
+
+type idleTimeoutReader struct {
+	rc       io.ReadCloser
+	timeout  time.Duration
+	timedOut atomic.Bool
+}
+
+func (r *idleTimeoutReader) Read(p []byte) (int, error) {
+	if r.timeout <= 0 {
+		return r.rc.Read(p)
+	}
+	var readDone atomic.Bool
+	timer := time.AfterFunc(r.timeout, func() {
+		if readDone.CompareAndSwap(false, true) {
+			r.timedOut.Store(true)
+			_ = r.rc.Close()
+		}
+	})
+	n, err := r.rc.Read(p)
+	readDone.Store(true)
+	timer.Stop()
+	if r.timedOut.Load() {
+		return n, fmt.Errorf("upstream stream idle timeout after %s", r.timeout)
+	}
+	return n, err
+}
 
 type admittedRequest struct {
 	reqID         string
@@ -45,10 +96,12 @@ type RelayHandler struct {
 	rateLimiter    domain.RateLimiter
 	quotaMgr       domain.QuotaManager
 	metrics        *observability.Registry
-	responsesCache *responsesPrefCache
-	aesKey         []byte
-	client         *http.Client
-	log            *slog.Logger
+	responsesCache    *responsesPrefCache
+	aesKey            []byte
+	transport         *http.Transport
+	client            *http.Client
+	streamIdleTimeout time.Duration
+	log               *slog.Logger
 }
 
 // NewRelayHandler constructs a RelayHandler with a pooled SSE-friendly HTTP transport.
@@ -69,18 +122,30 @@ func NewRelayHandler(
 		MaxIdleConnsPerHost:   200,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		ResponseHeaderTimeout: defaultUpstreamHeaderWait,
 	}
 	return &RelayHandler{
-		cache:          cacheMgr,
-		balancer:       bal,
-		adaptors:       adaptors,
-		channelRepo:    channelRepo,
-		sink:           sink,
-		responsesCache: newResponsesPrefCache(),
-		aesKey:         aesKey,
-		client:         &http.Client{Transport: transport},
-		log:            log,
+		cache:             cacheMgr,
+		balancer:          bal,
+		adaptors:          adaptors,
+		channelRepo:       channelRepo,
+		sink:              sink,
+		responsesCache:    newResponsesPrefCache(),
+		aesKey:            aesKey,
+		transport:         transport,
+		client:            &http.Client{Transport: transport},
+		streamIdleTimeout: defaultStreamIdleWait,
+		log:               log,
+	}
+}
+
+// SetUpstreamTimeouts configures upstream HTTP response-header and SSE inter-chunk idle timeouts.
+func (h *RelayHandler) SetUpstreamTimeouts(headerTimeout, streamIdleTimeout time.Duration) {
+	if headerTimeout > 0 && h.transport != nil {
+		h.transport.ResponseHeaderTimeout = headerTimeout
+	}
+	if streamIdleTimeout > 0 {
+		h.streamIdleTimeout = streamIdleTimeout
 	}
 }
 
@@ -219,8 +284,26 @@ func (h *RelayHandler) relayChatCore(
 ) {
 	reqSummary := summarizeChatRequest(req)
 	estPromptTokens := EstimatePromptTokens(req.Messages, req.Tools)
-	adm, ok := h.admitRequestWithWriter(w, r, reqID, reqStart, endpoint, req.Model, reqSummary, estPromptTokens, func(mp *domain.ModelPricing) int64 {
-		return EstimateReserveQuota(req, "", estPromptTokens, mp)
+	adm, ok := h.admitRequestWithWriter(w, r, reqID, reqStart, endpoint, req.Model, reqSummary, estPromptTokens, func(t *domain.Tenant, k *domain.APIKey, mp *domain.ModelPricing) int64 {
+		// Dynamically clamp unbounded requests (omitted max_tokens) to what the tenant/key can actually afford,
+		// preventing both false rejections of low-balance users and overdraft on long reasoning outputs.
+		if req.MaxTokens == nil || *req.MaxTokens <= 0 {
+			var availQuota int64
+			if qr, ok := h.quotaMgr.(effectiveQuotaReader); ok && h.quotaMgr != nil {
+				availQuota = qr.EffectiveAvailableQuota(r.Context(), t, k)
+			} else if t != nil {
+				availQuota = max(int64(0), t.AvailableQuota())
+			}
+			affordable := MaxAffordableCompletionTokens(mp, req.Model, t.TierGroup, availQuota, estPromptTokens)
+			if affordable >= minClampedOutputTokens && affordable < defaultMaxEstTokens {
+				clamped := affordable
+				req.MaxTokens = &clamped
+			} else if affordable >= defaultMaxEstTokens && affordable < unboundedSafetyCeiling {
+				clamped := defaultMaxEstTokens
+				req.MaxTokens = &clamped
+			}
+		}
+		return EstimateReserveQuota(req, t.TierGroup, estPromptTokens, mp)
 	}, errWriter)
 	if !ok {
 		return
@@ -415,15 +498,6 @@ func (h *RelayHandler) relayChatCore(
 				h.responsesCache.Clear(ch.ID, actualModel)
 			}
 
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-			h.balancer.ReportFailure(ch.ID, resp.StatusCode, retryAfter, false)
-
-			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired {
-				reason := fmt.Sprintf("upstream returned %d", resp.StatusCode)
-				_ = h.channelRepo.MarkHardTripped(context.Background(), ch.ID, reason)
-				h.cache.InvalidateRoutes(context.Background())
-			}
-
 			cleanErr := domain.SanitizeTraceText(string(errSnippet), 240)
 			attempts = append(attempts, domain.AttemptTrace{
 				Attempt:    len(attempts) + 1,
@@ -440,6 +514,20 @@ func (h *RelayHandler) relayChatCore(
 				Code:       fmt.Sprintf("upstream_%d", resp.StatusCode),
 				Message:    strings.TrimSpace(string(errSnippet)),
 			}
+
+			if !isRetryableUpstreamStatus(resp.StatusCode) {
+				break
+			}
+
+			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+			h.balancer.ReportFailure(ch.ID, resp.StatusCode, retryAfter, false)
+
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired {
+				reason := fmt.Sprintf("upstream returned %d", resp.StatusCode)
+				_ = h.channelRepo.MarkHardTripped(context.Background(), ch.ID, reason)
+				h.cache.InvalidateRoutes(context.Background())
+			}
+
 			retryCount++
 			continue
 		}
@@ -489,7 +577,7 @@ func (h *RelayHandler) admitRequest(
 	model string,
 	reqSummary string,
 	estPromptTokens int,
-	calcReserve func(mp *domain.ModelPricing) int64,
+	calcReserve func(tenant *domain.Tenant, key *domain.APIKey, mp *domain.ModelPricing) int64,
 ) (*admittedRequest, bool) {
 	return h.admitRequestWithWriter(w, r, reqID, reqStart, endpoint, model, reqSummary, estPromptTokens, calcReserve, defaultGatewayErrorWriter)
 }
@@ -503,7 +591,7 @@ func (h *RelayHandler) admitRequestWithWriter(
 	model string,
 	reqSummary string,
 	estPromptTokens int,
-	calcReserve func(mp *domain.ModelPricing) int64,
+	calcReserve func(tenant *domain.Tenant, key *domain.APIKey, mp *domain.ModelPricing) int64,
 	errWriter func(http.ResponseWriter, *domain.GatewayError),
 ) (*admittedRequest, bool) {
 	if errWriter == nil {
@@ -559,11 +647,7 @@ func (h *RelayHandler) admitRequestWithWriter(
 
 	var reservedQuota int64
 	if h.quotaMgr != nil {
-		// Recompute reserve with tenant tier discount accurately.
-		reservedQuota = calcReserve(mp)
-		if reservedQuota > 0 {
-			reservedQuota = int64(float64(reservedQuota)*groupDiscountMultiplier(tenant.TierGroup) + 0.9999)
-		}
+		reservedQuota = calcReserve(tenant, key, mp)
 		if reservedQuota < 1 {
 			reservedQuota = 1
 		}
@@ -794,7 +878,8 @@ func (h *RelayHandler) handleNonStreamSuccess(
 	if compTokens > 0 {
 		tpotMs = float64(ttftMs) / float64(compTokens)
 	}
-	h.balancer.ReportSuccess(ch.ID, float64(ttftMs), tpotMs)
+	// Do not pass non-streaming total latency as TTFT, or long generations will falsely trip L3 SlowTTFTMs.
+	h.balancer.ReportSuccess(ch.ID, 0, tpotMs)
 
 	costQuota := CalculateQuotaWithPricing(mp, req.Model, tenant.TierGroup, promptTokens, compTokens, cachedTokens)
 	if h.quotaMgr != nil {
@@ -882,7 +967,8 @@ func (h *RelayHandler) handleStreamAttempt(
 		return true, domain.ErrUpstreamFailure("streaming unsupported by response writer", nil), nil
 	}
 
-	scanner := bufio.NewScanner(resp.Body)
+	streamReader := &idleTimeoutReader{rc: resp.Body, timeout: h.streamIdleTimeout}
+	scanner := bufio.NewScanner(streamReader)
 	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 
 	var (

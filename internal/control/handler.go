@@ -2,12 +2,15 @@
 package control
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xukunming/fluxgate/internal/adaptor"
@@ -19,27 +22,130 @@ import (
 	"github.com/xukunming/fluxgate/internal/pkg/crypto"
 	"github.com/xukunming/fluxgate/internal/pkg/idgen"
 	"github.com/xukunming/fluxgate/internal/pkg/jwt"
+	"github.com/xukunming/fluxgate/internal/pkg/netguard"
 	"github.com/xukunming/fluxgate/internal/quota"
 )
 
-const adminTokenTTL = 24 * time.Hour
+const (
+	adminTokenTTL          = 24 * time.Hour
+	loginMaxFailedAttempts = 10
+	loginFailureWindow     = 5 * time.Minute
+)
+
+type loginFailureBucket struct {
+	attempts []time.Time
+}
+
+type loginRateLimiter struct {
+	mu          sync.Mutex
+	maxAttempts int
+	window      time.Duration
+	buckets     map[string]*loginFailureBucket
+}
+
+func newLoginRateLimiter(maxAttempts int, window time.Duration) *loginRateLimiter {
+	return &loginRateLimiter{
+		maxAttempts: maxAttempts,
+		window:      window,
+		buckets:     make(map[string]*loginFailureBucket),
+	}
+}
+
+func (l *loginRateLimiter) checkBlocked(ip string, now time.Time) (blocked bool, retryAfterSec int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, ok := l.buckets[ip]
+	if !ok {
+		return false, 0
+	}
+	cutoff := now.Add(-l.window)
+	kept := b.attempts[:0]
+	for _, ts := range b.attempts {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	b.attempts = kept
+	if len(kept) == 0 {
+		delete(l.buckets, ip)
+		return false, 0
+	}
+	if len(kept) >= l.maxAttempts {
+		rem := int(kept[0].Add(l.window).Sub(now).Seconds()) + 1
+		if rem < 1 {
+			rem = 1
+		}
+		return true, rem
+	}
+	return false, 0
+}
+
+func (l *loginRateLimiter) recordFailure(ip string, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.buckets) > 4096 {
+		cutoff := now.Add(-l.window)
+		for k, b := range l.buckets {
+			if len(b.attempts) == 0 || !b.attempts[len(b.attempts)-1].After(cutoff) {
+				delete(l.buckets, k)
+			}
+		}
+	}
+	b, ok := l.buckets[ip]
+	if !ok {
+		b = &loginFailureBucket{}
+		l.buckets[ip] = b
+	}
+	cutoff := now.Add(-l.window)
+	kept := b.attempts[:0]
+	for _, ts := range b.attempts {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	b.attempts = append(kept, now)
+}
+
+func (l *loginRateLimiter) clear(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.buckets, ip)
+}
+
+func extractClientIP(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		first := strings.TrimSpace(strings.Split(xff, ",")[0])
+		if first != "" {
+			return first
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return xri
+	}
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
 
 // Handler serves /api/admin/* management endpoints.
 type Handler struct {
-	cfg         *config.Config
-	tenantRepo  domain.TenantRepo
-	apiKeyRepo  domain.APIKeyRepo
-	credRepo    domain.CredentialRepo
-	channelRepo domain.ChannelRepo
-	ledgerRepo  domain.LedgerRepo
-	pricingRepo domain.ModelPricingRepo
-	alertRepo   domain.AlertRepo
-	alertEngine *alert.Engine
-	cache       *cache.Manager
-	balancer    *balancer.Router
-	quotaMgr    *quota.Manager
-	httpClient  *http.Client
-	aesKey      []byte
+	cfg            *config.Config
+	tenantRepo     domain.TenantRepo
+	apiKeyRepo     domain.APIKeyRepo
+	credRepo       domain.CredentialRepo
+	channelRepo    domain.ChannelRepo
+	ledgerRepo     domain.LedgerRepo
+	pricingRepo    domain.ModelPricingRepo
+	alertRepo      domain.AlertRepo
+	alertEngine    *alert.Engine
+	metricsHandler http.Handler
+	cache          *cache.Manager
+	balancer       *balancer.Router
+	quotaMgr       *quota.Manager
+	httpClient     *http.Client
+	loginLimiter   *loginRateLimiter
+	aesKey         []byte
 }
 
 // NewHandler creates a control-plane Handler.
@@ -54,17 +160,24 @@ func NewHandler(
 	quotaMgr *quota.Manager,
 	aesKey []byte,
 ) *Handler {
+	policy := netguard.Policy{
+		AllowPrivate: cfg == nil || cfg.Server.Mode != "production",
+	}
+	if cfg != nil {
+		policy.AllowHosts = cfg.Security.OutboundAllowHosts
+	}
 	return &Handler{
-		cfg:         cfg,
-		tenantRepo:  tenantRepo,
-		apiKeyRepo:  apiKeyRepo,
-		channelRepo: channelRepo,
-		ledgerRepo:  ledgerRepo,
-		cache:       cacheMgr,
-		balancer:    bal,
-		quotaMgr:    quotaMgr,
-		httpClient:  &http.Client{Timeout: 15 * time.Second},
-		aesKey:      aesKey,
+		cfg:          cfg,
+		tenantRepo:   tenantRepo,
+		apiKeyRepo:   apiKeyRepo,
+		channelRepo:  channelRepo,
+		ledgerRepo:   ledgerRepo,
+		cache:        cacheMgr,
+		balancer:     bal,
+		quotaMgr:     quotaMgr,
+		httpClient:   netguard.NewSafeHTTPClient(15*time.Second, policy),
+		loginLimiter: newLoginRateLimiter(loginMaxFailedAttempts, loginFailureWindow),
+		aesKey:       aesKey,
 	}
 }
 
@@ -82,6 +195,11 @@ func (h *Handler) SetCredentialRepo(repo domain.CredentialRepo) {
 func (h *Handler) SetAlertSubsystem(repo domain.AlertRepo, eng *alert.Engine) {
 	h.alertRepo = repo
 	h.alertEngine = eng
+}
+
+// SetMetricsHandler attaches the Prometheus exposition handler for JWT-protected console scraping.
+func (h *Handler) SetMetricsHandler(mh http.Handler) {
+	h.metricsHandler = mh
 }
 
 // RegisterRoutes attaches all control-plane endpoints to mux.
@@ -124,6 +242,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/logs/{request_id}", h.withAdminAuth(h.handleGetLogDetail))
 	mux.HandleFunc("GET /api/admin/ledger", h.withAdminAuth(h.handleListLedger))
 	mux.HandleFunc("GET /api/admin/metrics/overview", h.withAdminAuth(h.handleMetricsOverview))
+	mux.HandleFunc("GET /api/admin/metrics/prometheus", h.withAdminAuth(h.handlePrometheusMetrics))
 
 	mux.HandleFunc("GET /api/admin/models", h.withAdminAuth(h.handleListModelsCatalog))
 	mux.HandleFunc("POST /api/admin/models/register", h.withAdminAuth(h.handleRegisterModel))
@@ -157,6 +276,16 @@ func (h *Handler) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	clientIP := extractClientIP(r)
+	if h.loginLimiter != nil {
+		if blocked, retryAfter := h.loginLimiter.checkBlocked(clientIP, now); blocked {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			domain.ErrRateLimited("admin_login_rate_limited", "too many failed login attempts; try again later").WriteJSON(w)
+			return
+		}
+	}
+
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -165,9 +294,17 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
 		return
 	}
-	if body.Username != h.cfg.Security.AdminUsername || body.Password != h.cfg.Security.AdminPassword {
+	userMatch := subtle.ConstantTimeCompare([]byte(body.Username), []byte(h.cfg.Security.AdminUsername)) == 1
+	passMatch := subtle.ConstantTimeCompare([]byte(body.Password), []byte(h.cfg.Security.AdminPassword)) == 1
+	if !userMatch || !passMatch {
+		if h.loginLimiter != nil {
+			h.loginLimiter.recordFailure(clientIP, now)
+		}
 		domain.ErrUnauthorized("invalid admin credentials").WriteJSON(w)
 		return
+	}
+	if h.loginLimiter != nil {
+		h.loginLimiter.clear(clientIP)
 	}
 	tok, exp, err := jwt.Sign(body.Username, h.cfg.Security.JWTSecret, adminTokenTTL)
 	if err != nil {
@@ -179,6 +316,14 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		"expires_at": exp,
 		"username":   body.Username,
 	})
+}
+
+func (h *Handler) handlePrometheusMetrics(w http.ResponseWriter, r *http.Request) {
+	if h.metricsHandler == nil {
+		domain.ErrNotFound("metrics registry unavailable").WriteJSON(w)
+		return
+	}
+	h.metricsHandler.ServeHTTP(w, r)
 }
 
 // --- Tenants ---

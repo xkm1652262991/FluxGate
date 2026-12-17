@@ -24,12 +24,14 @@ type Config struct {
 // ServerConfig configures the HTTP gateway and control plane server.
 // WriteTimeout is intentionally omitted (remains 0) so long-lived SSE streams are never severed.
 type ServerConfig struct {
-	Host                string `yaml:"host"`
-	Port                int    `yaml:"port"`
-	Role                string `yaml:"role"`
-	Mode                string `yaml:"mode"`
-	ReadHeaderTimeoutMs int    `yaml:"read_header_timeout_ms"`
-	IdleTimeoutSec      int    `yaml:"idle_timeout_sec"`
+	Host                     string `yaml:"host"`
+	Port                     int    `yaml:"port"`
+	Role                     string `yaml:"role"`
+	Mode                     string `yaml:"mode"`
+	ReadHeaderTimeoutMs      int    `yaml:"read_header_timeout_ms"`
+	IdleTimeoutSec           int    `yaml:"idle_timeout_sec"`
+	UpstreamHeaderTimeoutSec int    `yaml:"upstream_header_timeout_sec"`
+	StreamIdleTimeoutSec     int    `yaml:"stream_idle_timeout_sec"`
 }
 
 // Address returns host:port listen address.
@@ -45,6 +47,22 @@ func (s ServerConfig) ReadHeaderTimeout() time.Duration {
 // IdleTimeout returns the HTTP keep-alive idle timeout duration.
 func (s ServerConfig) IdleTimeout() time.Duration {
 	return time.Duration(s.IdleTimeoutSec) * time.Second
+}
+
+// UpstreamHeaderTimeout returns the maximum wait for upstream HTTP response headers.
+func (s ServerConfig) UpstreamHeaderTimeout() time.Duration {
+	if s.UpstreamHeaderTimeoutSec <= 0 {
+		return 180 * time.Second
+	}
+	return time.Duration(s.UpstreamHeaderTimeoutSec) * time.Second
+}
+
+// StreamIdleTimeout returns the max silence allowed between SSE stream reads before aborting a stalled stream.
+func (s ServerConfig) StreamIdleTimeout() time.Duration {
+	if s.StreamIdleTimeoutSec <= 0 {
+		return 45 * time.Second
+	}
+	return time.Duration(s.StreamIdleTimeoutSec) * time.Second
 }
 
 // MySQLConfig configures database connectivity and pooling.
@@ -72,12 +90,15 @@ type KafkaConfig struct {
 	FlushIntervalMs int      `yaml:"flush_interval_ms"`
 }
 
-// SecurityConfig configures JWT authentication and upstream channel secret encryption.
+// SecurityConfig configures JWT authentication, upstream secret encryption, and network hardening.
 type SecurityConfig struct {
-	JWTSecret        string `yaml:"jwt_secret"`
-	ChannelAESKeyHex string `yaml:"channel_aes_key_hex"`
-	AdminUsername    string `yaml:"admin_username"`
-	AdminPassword    string `yaml:"admin_password"`
+	JWTSecret          string   `yaml:"jwt_secret"`
+	ChannelAESKeyHex   string   `yaml:"channel_aes_key_hex"`
+	AdminUsername      string   `yaml:"admin_username"`
+	AdminPassword      string   `yaml:"admin_password"`
+	MetricsToken       string   `yaml:"metrics_token"`
+	AdminCORSOrigins   []string `yaml:"admin_cors_origins"`
+	OutboundAllowHosts []string `yaml:"outbound_allow_hosts"`
 }
 
 // LogConfig configures structured logging behavior.
@@ -90,12 +111,14 @@ type LogConfig struct {
 func DefaultConfig() *Config {
 	return &Config{
 		Server: ServerConfig{
-			Host:                "0.0.0.0",
-			Port:                8080,
-			Role:                "all",
-			Mode:                "embedded",
-			ReadHeaderTimeoutMs: 10000,
-			IdleTimeoutSec:      120,
+			Host:                     "0.0.0.0",
+			Port:                     8080,
+			Role:                     "all",
+			Mode:                     "embedded",
+			ReadHeaderTimeoutMs:      10000,
+			IdleTimeoutSec:           120,
+			UpstreamHeaderTimeoutSec: 180,
+			StreamIdleTimeoutSec:     45,
 		},
 		MySQL: MySQLConfig{
 			DSN:                "root:fluxgate_root@tcp(127.0.0.1:3306)/fluxgate?charset=utf8mb4&parseTime=True&loc=Local",
@@ -168,6 +191,20 @@ func (c *Config) applyEnvOverrides() error {
 		}
 		c.Server.Port = port
 	}
+	if v := strings.TrimSpace(os.Getenv("FLUXGATE_UPSTREAM_HEADER_TIMEOUT_SEC")); v != "" {
+		sec, err := strconv.Atoi(v)
+		if err != nil || sec <= 0 {
+			return fmt.Errorf("invalid FLUXGATE_UPSTREAM_HEADER_TIMEOUT_SEC %q", v)
+		}
+		c.Server.UpstreamHeaderTimeoutSec = sec
+	}
+	if v := strings.TrimSpace(os.Getenv("FLUXGATE_STREAM_IDLE_TIMEOUT_SEC")); v != "" {
+		sec, err := strconv.Atoi(v)
+		if err != nil || sec <= 0 {
+			return fmt.Errorf("invalid FLUXGATE_STREAM_IDLE_TIMEOUT_SEC %q", v)
+		}
+		c.Server.StreamIdleTimeoutSec = sec
+	}
 	if v := strings.TrimSpace(os.Getenv("FLUXGATE_MYSQL_DSN")); v != "" {
 		c.MySQL.DSN = v
 	}
@@ -212,6 +249,15 @@ func (c *Config) applyEnvOverrides() error {
 	if v := strings.TrimSpace(os.Getenv("FLUXGATE_ADMIN_PASSWORD")); v != "" {
 		c.Security.AdminPassword = v
 	}
+	if v := strings.TrimSpace(os.Getenv("FLUXGATE_METRICS_TOKEN")); v != "" {
+		c.Security.MetricsToken = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FLUXGATE_ADMIN_CORS_ORIGINS")); v != "" {
+		c.Security.AdminCORSOrigins = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("FLUXGATE_OUTBOUND_ALLOW_HOSTS")); v != "" {
+		c.Security.OutboundAllowHosts = splitCSV(v)
+	}
 	if v := strings.TrimSpace(os.Getenv("FLUXGATE_LOG_LEVEL")); v != "" {
 		c.Log.Level = v
 	}
@@ -244,4 +290,15 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("security.channel_aes_key_hex must be a 64-char hex string (32 bytes)")
 	}
 	return nil
+}
+
+func splitCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }

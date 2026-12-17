@@ -204,6 +204,40 @@ func EstimateReserveQuota(req *domain.ChatCompletionRequest, tierGroup string, e
 	return CalculateQuotaWithPricing(mp, model, tierGroup, estPromptTokens, maxComp, 0)
 }
 
+// MaxAffordableCompletionTokens computes the largest output token ceiling that fits within availableQuota
+// after paying for estPromptTokens and any per-call base fee.
+func MaxAffordableCompletionTokens(mp *domain.ModelPricing, model, tierGroup string, availableQuota int64, estPromptTokens int) int {
+	if availableQuota <= 0 {
+		return 0
+	}
+	promptCost := CalculateQuotaWithPricing(mp, model, tierGroup, estPromptTokens, 0, 0)
+	if availableQuota <= promptCost {
+		return 0
+	}
+
+	groupMult := groupDiscountMultiplier(tierGroup)
+	var outPer1K float64
+	if mp != nil && mp.Status == 1 {
+		outPer1K = float64(mp.OutputMicroPer1K) * groupMult
+	} else {
+		outPer1K = baseCompletionPer1K * modelPriceMultiplier(model) * groupMult
+	}
+	if outPer1K <= 0 {
+		return defaultMaxEstTokens
+	}
+
+	remaining := availableQuota - promptCost
+	maxComp := int(math.Floor(float64(remaining) * 1000.0 / outPer1K))
+	if maxComp <= 0 {
+		return 0
+	}
+	// Adjust down by at most a couple tokens so math.Ceil in CalculateQuotaWithPricing never exceeds availableQuota.
+	for maxComp > 0 && CalculateQuotaWithPricing(mp, model, tierGroup, estPromptTokens, maxComp, 0) > availableQuota {
+		maxComp--
+	}
+	return maxComp
+}
+
 // CalculateImageQuota computes micro_quota for image generation endpoints based on image count, size, and quality.
 func CalculateImageQuota(mp *domain.ModelPricing, tierGroup string, n int, size, quality string) int64 {
 	if n <= 0 {

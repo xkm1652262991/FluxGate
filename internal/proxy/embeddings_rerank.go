@@ -89,8 +89,8 @@ func (h *RelayHandler) relayJSONEndpoint(
 	reqSummary string,
 	rawBody []byte,
 ) {
-	adm, ok := h.admitRequest(w, r, reqID, reqStart, endpointSuffix, model, reqSummary, estPromptTokens, func(mp *domain.ModelPricing) int64 {
-		return CalculateQuotaWithPricing(mp, model, "default", estPromptTokens, 0, 0)
+	adm, ok := h.admitRequest(w, r, reqID, reqStart, endpointSuffix, model, reqSummary, estPromptTokens, func(t *domain.Tenant, _ *domain.APIKey, mp *domain.ModelPricing) int64 {
+		return CalculateQuotaWithPricing(mp, model, t.TierGroup, estPromptTokens, 0, 0)
 	})
 	if !ok {
 		return
@@ -177,14 +177,6 @@ func (h *RelayHandler) relayJSONEndpoint(
 			_ = resp.Body.Close()
 			h.balancer.ReleaseInflight(ch.ID)
 
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-			h.balancer.ReportFailure(ch.ID, resp.StatusCode, retryAfter, false)
-			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired {
-				reason := fmt.Sprintf("upstream returned %d", resp.StatusCode)
-				_ = h.channelRepo.MarkHardTripped(context.Background(), ch.ID, reason)
-				h.cache.InvalidateRoutes(context.Background())
-			}
-
 			attempts = append(attempts, domain.AttemptTrace{
 				Attempt: attempt + 1, ChannelID: ch.ID, Provider: ch.ProviderType, Model: actualModel, StatusCode: resp.StatusCode, LatencyMs: int(time.Since(attemptStart).Milliseconds()), Error: domain.SanitizeTraceText(string(errSnippet), 240),
 			})
@@ -194,6 +186,18 @@ func (h *RelayHandler) relayJSONEndpoint(
 				Code:       fmt.Sprintf("upstream_%d", resp.StatusCode),
 				Message:    strings.TrimSpace(string(errSnippet)),
 			}
+			if !isRetryableUpstreamStatus(resp.StatusCode) {
+				break
+			}
+
+			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+			h.balancer.ReportFailure(ch.ID, resp.StatusCode, retryAfter, false)
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired {
+				reason := fmt.Sprintf("upstream returned %d", resp.StatusCode)
+				_ = h.channelRepo.MarkHardTripped(context.Background(), ch.ID, reason)
+				h.cache.InvalidateRoutes(context.Background())
+			}
+
 			retryCount++
 			continue
 		}

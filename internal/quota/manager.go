@@ -355,6 +355,42 @@ func (m *Manager) GetTenantRuntimeQuota(ctx context.Context, tenantID uint64) (a
 	return avail, frozen, true, nil
 }
 
+// EffectiveAvailableQuota returns the tightest live spendable micro_quota across tenant lifetime balance,
+// tenant periodic budget, API key sub-cap, and API key periodic budget.
+func (m *Manager) EffectiveAvailableQuota(ctx context.Context, tenant *domain.Tenant, key *domain.APIKey) int64 {
+	if tenant == nil {
+		return 0
+	}
+	eff := max(int64(0), tenant.AvailableQuota())
+	if avail, _, exists, err := m.GetTenantRuntimeQuota(ctx, tenant.ID); err == nil && exists {
+		eff = max(int64(0), avail)
+	}
+	if tenant.BudgetLimitQuota > 0 && domain.NormalizeBudgetPeriod(tenant.BudgetPeriod) != "" && domain.NormalizeBudgetPeriod(tenant.BudgetPeriod) != domain.BudgetPeriodNone {
+		used, frozen, _ := m.GetTenantRuntimeBudget(ctx, tenant)
+		rem := max(int64(0), tenant.BudgetLimitQuota-used-frozen)
+		eff = min(eff, rem)
+	}
+	if key != nil {
+		if !key.IsUnlimited() {
+			keyAvail := max(int64(0), key.QuotaLimit-key.UsedQuota)
+			if m.rdb != nil {
+				if vals, err := m.rdb.HGetAll(ctx, apiKeyQuotaKey(tenant.ID, key.ID)).Result(); err == nil && len(vals) > 0 {
+					if v, pErr := strconv.ParseInt(vals["avail"], 10, 64); pErr == nil {
+						keyAvail = max(int64(0), v)
+					}
+				}
+			}
+			eff = min(eff, keyAvail)
+		}
+		if key.BudgetLimitQuota > 0 && domain.NormalizeBudgetPeriod(key.BudgetPeriod) != "" && domain.NormalizeBudgetPeriod(key.BudgetPeriod) != domain.BudgetPeriodNone {
+			used, frozen, _ := m.GetAPIKeyRuntimeBudget(ctx, key)
+			rem := max(int64(0), key.BudgetLimitQuota-used-frozen)
+			eff = min(eff, rem)
+		}
+	}
+	return max(int64(0), eff)
+}
+
 // GetTenantRuntimeBudget returns live periodic budget usage, frozen amount, and next reset time for tenant.
 func (m *Manager) GetTenantRuntimeBudget(ctx context.Context, t *domain.Tenant) (used, frozen int64, resetAt *time.Time) {
 	if t == nil {

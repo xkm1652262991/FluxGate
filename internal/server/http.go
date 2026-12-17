@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -26,7 +27,9 @@ import (
 	"github.com/xukunming/fluxgate/internal/observability"
 	"github.com/xukunming/fluxgate/internal/pkg/crypto"
 	"github.com/xukunming/fluxgate/internal/pkg/idgen"
+	"github.com/xukunming/fluxgate/internal/pkg/jwt"
 	"github.com/xukunming/fluxgate/internal/pkg/logger"
+	"github.com/xukunming/fluxgate/internal/pkg/netguard"
 	"github.com/xukunming/fluxgate/internal/proxy"
 	"github.com/xukunming/fluxgate/internal/quota"
 	"github.com/xukunming/fluxgate/internal/ratelimit"
@@ -224,11 +227,16 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 	})
 
 	app.Relay = proxy.NewRelayHandler(app.Cache, app.Balancer, app.Adaptors, app.ChannelRepo, app.Sink, aesKey, log)
+	app.Relay.SetUpstreamTimeouts(cfg.Server.UpstreamHeaderTimeout(), cfg.Server.StreamIdleTimeout())
 	app.Relay.SetRateLimiter(app.RateLimiter)
 	app.Relay.SetQuotaManager(app.QuotaMgr)
 	app.Relay.SetMetrics(app.Metrics)
 
 	app.AlertEngine = alert.NewEngine(app.AlertRepo, app.TenantRepo, app.LedgerRepo, app.Balancer, app.QuotaMgr, app.Redis, app.Metrics, log)
+	app.AlertEngine.SetOutboundPolicy(netguard.Policy{
+		AllowPrivate: cfg.Server.Mode != "production",
+		AllowHosts:   cfg.Security.OutboundAllowHosts,
+	})
 	app.AlertEngine.Start(ctx, 15*time.Second)
 
 	app.Control = control.NewHandler(
@@ -245,11 +253,12 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 	app.Control.SetPricingRepo(app.PricingRepo)
 	app.Control.SetAlertSubsystem(app.AlertRepo, app.AlertEngine)
 	app.Control.SetCredentialRepo(app.CredentialRepo)
+	app.Control.SetMetricsHandler(app.Metrics)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", app.handleHealthz)
 	mux.HandleFunc("GET /readyz", app.handleReadyz)
-	mux.Handle("GET /metrics", app.Metrics)
+	mux.Handle("GET /metrics", app.metricsAuthMiddleware(app.Metrics))
 	mux.HandleFunc("GET /v1/models", app.Relay.HandleModels)
 	mux.HandleFunc("POST /v1/chat/completions", app.Relay.HandleChatCompletions)
 	mux.HandleFunc("POST /v1/messages", app.Relay.HandleMessages)
@@ -260,7 +269,7 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 	mux.HandleFunc("POST /v1/audio/transcriptions", app.Relay.HandleAudioTranscriptions)
 	app.Control.RegisterRoutes(mux)
 
-	app.Handler = corsMiddleware(requestIDMiddleware(mux))
+	app.Handler = corsMiddleware(cfg, requestIDMiddleware(mux))
 	return app, nil
 }
 
@@ -323,9 +332,65 @@ func requestIDMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func corsMiddleware(next http.Handler) http.Handler {
+func (a *App) metricsAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		metricsToken := strings.TrimSpace(a.Cfg.Security.MetricsToken)
+		if metricsToken == "" && a.Cfg.Server.Mode != "production" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		if !strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+			domain.ErrUnauthorized("metrics endpoint requires bearer authentication").WriteJSON(w)
+			return
+		}
+		tok := strings.TrimSpace(auth[7:])
+		if metricsToken != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(metricsToken)) == 1 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if _, err := jwt.Verify(tok, a.Cfg.Security.JWTSecret); err == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		domain.ErrUnauthorized("invalid metrics bearer token").WriteJSON(w)
+	})
+}
+
+func corsMiddleware(cfg *config.Config, next http.Handler) http.Handler {
+	allowedAdminOrigins := make(map[string]struct{})
+	allowAllAdmin := false
+	if cfg != nil {
+		for _, o := range cfg.Security.AdminCORSOrigins {
+			trimmed := strings.TrimRight(strings.TrimSpace(o), "/")
+			if trimmed == "*" {
+				allowAllAdmin = true
+			} else if trimmed != "" {
+				allowedAdminOrigins[strings.ToLower(trimmed)] = struct{}{}
+			}
+		}
+	}
+	isProd := cfg != nil && cfg.Server.Mode == "production"
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		isAdminRoute := strings.HasPrefix(r.URL.Path, "/api/admin/") || r.URL.Path == "/metrics"
+		if isAdminRoute {
+			w.Header().Add("Vary", "Origin")
+			origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
+			if allowAllAdmin || (!isProd && len(allowedAdminOrigins) == 0) {
+				if origin != "" {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+				} else if !isProd {
+					w.Header().Set("Access-Control-Allow-Origin", "*")
+				}
+			} else if origin != "" {
+				if _, ok := allowedAdminOrigins[strings.ToLower(origin)]; ok {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+				}
+			}
+		} else {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, x-api-key, anthropic-version, anthropic-beta, Content-Type, X-Request-Id, X-Mock-TTFT-Ms, X-Mock-TPOT-Ms, X-Mock-Tokens, X-Mock-Force-Status, X-Mock-Retry-After, X-Mock-Drop-After-Chunks")
 		w.Header().Set("Access-Control-Expose-Headers", "X-FluxGate-Request-Id, X-FluxGate-Channel-Id, X-FluxGate-Provider, X-FluxGate-Retry-Count, X-FluxGate-TTFT-Ms, X-FluxGate-Reserved-Quota")

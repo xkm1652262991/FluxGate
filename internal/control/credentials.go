@@ -12,6 +12,7 @@ import (
 	"github.com/xukunming/fluxgate/internal/adaptor"
 	"github.com/xukunming/fluxgate/internal/domain"
 	"github.com/xukunming/fluxgate/internal/pkg/crypto"
+	"github.com/xukunming/fluxgate/internal/pkg/netguard"
 )
 
 func (h *Handler) handleListCredentials(w http.ResponseWriter, r *http.Request) {
@@ -351,7 +352,7 @@ func (h *Handler) handleTestCredential(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	client := h.httpClient
 	if client == nil {
-		client = &http.Client{Timeout: 12 * time.Second}
+		client = netguard.NewSafeHTTPClient(12*time.Second, netguard.Policy{})
 	}
 	res := probeChannelConnectivity(ctx, client, synthCh, plainKey, testModel)
 	writeJSON(w, http.StatusOK, res)

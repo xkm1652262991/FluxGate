@@ -19,6 +19,7 @@ import (
 	"github.com/xukunming/fluxgate/internal/balancer"
 	"github.com/xukunming/fluxgate/internal/domain"
 	"github.com/xukunming/fluxgate/internal/observability"
+	"github.com/xukunming/fluxgate/internal/pkg/netguard"
 	"github.com/xukunming/fluxgate/internal/quota"
 )
 
@@ -32,6 +33,7 @@ type Engine struct {
 	rdb        *redis.Client
 	metrics    *observability.Registry
 	client     *http.Client
+	netPolicy  netguard.Policy
 	log        *slog.Logger
 
 	mu     sync.Mutex
@@ -52,6 +54,7 @@ func NewEngine(
 	if log == nil {
 		log = slog.Default()
 	}
+	defaultPolicy := netguard.Policy{AllowPrivate: true}
 	return &Engine{
 		alertRepo:  alertRepo,
 		tenantRepo: tenantRepo,
@@ -60,10 +63,20 @@ func NewEngine(
 		quotaMgr:   quotaMgr,
 		rdb:        rdb,
 		metrics:    metrics,
-		client:     &http.Client{Timeout: 5 * time.Second},
+		client:     netguard.NewSafeHTTPClient(5*time.Second, defaultPolicy),
+		netPolicy:  defaultPolicy,
 		log:        log,
 		lastAt:     make(map[string]time.Time),
 	}
+}
+
+// SetOutboundPolicy updates the SSRF outbound network policy used for webhook delivery.
+func (e *Engine) SetOutboundPolicy(policy netguard.Policy) {
+	if e == nil {
+		return
+	}
+	e.netPolicy = policy
+	e.client = netguard.NewSafeHTTPClient(5*time.Second, policy)
 }
 
 // Start launches periodic background evaluation until ctx is canceled.
@@ -333,6 +346,9 @@ func (e *Engine) dispatchWebhook(ctx context.Context, webhookType, webhookURL st
 	target := strings.TrimSpace(webhookURL)
 	if target == "" {
 		return "skipped", ""
+	}
+	if err := e.netPolicy.ValidateURL(target); err != nil {
+		return "failed", domain.SanitizeTraceText(err.Error(), 200)
 	}
 
 	var payload any

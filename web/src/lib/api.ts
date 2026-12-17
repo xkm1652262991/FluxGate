@@ -450,8 +450,20 @@ export async function listAlertEvents(limit = 100): Promise<AlertEvent[]> {
 }
 
 export async function fetchRawPrometheusMetrics(): Promise<string> {
-  const resp = await fetch(`${API_BASE}/metrics`, { cache: "no-store" });
-  if (!resp.ok) throw new Error(`拉取 /metrics 失败：HTTP ${resp.status}`);
+  const token = getAdminToken();
+  const headers = new Headers();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const resp = await fetch(`${API_BASE}/api/admin/metrics/prometheus`, {
+    headers,
+    cache: "no-store",
+  });
+  if (resp.status === 401) {
+    clearAdminToken();
+    throw new ApiError(401, "unauthorized", "管理员会话已过期，请重新登录");
+  }
+  if (!resp.ok) throw new Error(`拉取 Prometheus 指标失败：HTTP ${resp.status}`);
   return resp.text();
 }
 

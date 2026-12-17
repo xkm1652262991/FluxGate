@@ -18,6 +18,7 @@ import (
 	"github.com/xukunming/fluxgate/internal/balancer"
 	"github.com/xukunming/fluxgate/internal/domain"
 	"github.com/xukunming/fluxgate/internal/pkg/crypto"
+	"github.com/xukunming/fluxgate/internal/pkg/netguard"
 )
 
 func isValidProviderType(p string) bool {
@@ -347,7 +348,7 @@ func (h *Handler) handleTestChannel(w http.ResponseWriter, r *http.Request) {
 
 	client := h.httpClient
 	if client == nil {
-		client = &http.Client{Timeout: 12 * time.Second}
+		client = netguard.NewSafeHTTPClient(12*time.Second, netguard.Policy{})
 	}
 	res := probeChannelConnectivity(ctx, client, ch, plainKey, actualModel)
 	writeJSON(w, http.StatusOK, res)
@@ -572,7 +573,7 @@ func discoverUpstreamModels(
 	plainKey string,
 ) (models []string, probeTarget string, warning string, gwErr *domain.GatewayError) {
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = netguard.NewSafeHTTPClient(15*time.Second, netguard.Policy{})
 	}
 	provider := strings.ToLower(strings.TrimSpace(ch.ProviderType))
 	vendor := domain.NormalizeVendor(ch.Vendor, provider)

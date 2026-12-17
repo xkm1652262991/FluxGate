@@ -132,14 +132,6 @@ func (h *RelayHandler) executeMultimodalFailover(
 			_ = resp.Body.Close()
 			h.balancer.ReleaseInflight(ch.ID)
 
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-			h.balancer.ReportFailure(ch.ID, resp.StatusCode, retryAfter, false)
-			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired {
-				reason := fmt.Sprintf("upstream returned %d", resp.StatusCode)
-				_ = h.channelRepo.MarkHardTripped(context.Background(), ch.ID, reason)
-				h.cache.InvalidateRoutes(context.Background())
-			}
-
 			attempts = append(attempts, domain.AttemptTrace{
 				Attempt: attempt + 1, ChannelID: ch.ID, Provider: ch.ProviderType, Model: actualModel,
 				StatusCode: resp.StatusCode, LatencyMs: int(time.Since(attemptStart).Milliseconds()), Error: domain.SanitizeTraceText(string(errSnippet), 240),
@@ -150,6 +142,18 @@ func (h *RelayHandler) executeMultimodalFailover(
 				Code:       fmt.Sprintf("upstream_%d", resp.StatusCode),
 				Message:    strings.TrimSpace(string(errSnippet)),
 			}
+			if !isRetryableUpstreamStatus(resp.StatusCode) {
+				break
+			}
+
+			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+			h.balancer.ReportFailure(ch.ID, resp.StatusCode, retryAfter, false)
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired {
+				reason := fmt.Sprintf("upstream returned %d", resp.StatusCode)
+				_ = h.channelRepo.MarkHardTripped(context.Background(), ch.ID, reason)
+				h.cache.InvalidateRoutes(context.Background())
+			}
+
 			retryCount++
 			continue
 		}
@@ -202,8 +206,8 @@ func (h *RelayHandler) HandleImageGenerations(w http.ResponseWriter, r *http.Req
 
 	reqSummary := domain.SanitizeTraceText(fmt.Sprintf("[n=%d size=%s quality=%s] %s", n, size, quality, req.Prompt), 480)
 	estTokens := max(16, n*256)
-	adm, ok := h.admitRequest(w, r, reqID, reqStart, "/v1/images/generations", req.Model, reqSummary, estTokens, func(mp *domain.ModelPricing) int64 {
-		return CalculateImageQuota(mp, "", n, size, quality)
+	adm, ok := h.admitRequest(w, r, reqID, reqStart, "/v1/images/generations", req.Model, reqSummary, estTokens, func(t *domain.Tenant, _ *domain.APIKey, mp *domain.ModelPricing) int64 {
+		return CalculateImageQuota(mp, t.TierGroup, n, size, quality)
 	})
 	if !ok {
 		return
@@ -236,7 +240,8 @@ func (h *RelayHandler) HandleImageGenerations(w http.ResponseWriter, r *http.Req
 				h.finishFailedRequest(w, reqID, adm.tenant.ID, adm.key.ID, "/v1/images/generations", req.Model, false, adm.reservedQuota, retryCount, reqStart, reqSummary, attempts, domain.ErrUpstreamFailure("failed to read upstream image response", readErr))
 				return
 			}
-			h.balancer.ReportSuccess(ch.ID, float64(latencyMs), 0)
+			// Non-streaming image generation latency must not pollute streaming TTFT or trip L3 SlowTTFTMs.
+			h.balancer.ReportSuccess(ch.ID, 0, 0)
 
 			actualImages := n
 			var parsedImg domain.ImageGenerationResponse
@@ -285,8 +290,8 @@ func (h *RelayHandler) HandleAudioSpeech(w http.ResponseWriter, r *http.Request)
 	}
 	reqSummary := domain.SanitizeTraceText(fmt.Sprintf("[voice=%s chars=%d] %s", voice, charCount, req.Input), 480)
 	estTokens := max(4, charCount/3)
-	adm, ok := h.admitRequest(w, r, reqID, reqStart, "/v1/audio/speech", req.Model, reqSummary, estTokens, func(mp *domain.ModelPricing) int64 {
-		return CalculateTTSQuota(mp, "", charCount)
+	adm, ok := h.admitRequest(w, r, reqID, reqStart, "/v1/audio/speech", req.Model, reqSummary, estTokens, func(t *domain.Tenant, _ *domain.APIKey, mp *domain.ModelPricing) int64 {
+		return CalculateTTSQuota(mp, t.TierGroup, charCount)
 	})
 	if !ok {
 		return
@@ -378,8 +383,8 @@ func (h *RelayHandler) HandleAudioTranscriptions(w http.ResponseWriter, r *http.
 	estReserveSec := math.Max(2.0, float64(audioBytes)/8000.0)
 	reqSummary := domain.SanitizeTraceText(fmt.Sprintf("[file=%s bytes=%d est_sec=%.1f]", fileName, audioBytes, estReserveSec), 480)
 	estTokens := max(8, int(estReserveSec)*5)
-	adm, ok := h.admitRequest(w, r, reqID, reqStart, "/v1/audio/transcriptions", model, reqSummary, estTokens, func(mp *domain.ModelPricing) int64 {
-		return CalculateSTTQuota(mp, "", estReserveSec)
+	adm, ok := h.admitRequest(w, r, reqID, reqStart, "/v1/audio/transcriptions", model, reqSummary, estTokens, func(t *domain.Tenant, _ *domain.APIKey, mp *domain.ModelPricing) int64 {
+		return CalculateSTTQuota(mp, t.TierGroup, estReserveSec)
 	})
 	if !ok {
 		return
@@ -422,7 +427,8 @@ func (h *RelayHandler) HandleAudioTranscriptions(w http.ResponseWriter, r *http.
 				h.finishFailedRequest(w, reqID, adm.tenant.ID, adm.key.ID, "/v1/audio/transcriptions", model, false, adm.reservedQuota, retryCount, reqStart, reqSummary, attempts, domain.ErrUpstreamFailure("failed to read transcription response", readErr))
 				return
 			}
-			h.balancer.ReportSuccess(ch.ID, float64(latencyMs), 0)
+			// Non-streaming transcription latency must not pollute streaming TTFT or trip L3 SlowTTFTMs.
+			h.balancer.ReportSuccess(ch.ID, 0, 0)
 
 			actualSec := math.Max(1.0, float64(audioBytes)/16000.0)
 			var parsedSTT domain.AudioTranscriptionResponse

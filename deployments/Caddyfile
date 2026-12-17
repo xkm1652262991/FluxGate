@@ -3,9 +3,9 @@
 # - With a domain later:     set SITE_ADDRESS=gateway.example.com for automatic Let's Encrypt HTTPS
 
 {$SITE_ADDRESS::80} {
-	# Backend API, SSE streams, and health/metrics endpoints
+	# Backend API, SSE streams, and health probes (/metrics is intentionally not exposed publicly)
 	# Intentionally omit response compression here so text/event-stream (SSE) chunks flush immediately.
-	@backend path /v1/* /api/* /healthz /readyz /metrics
+	@backend path /v1/* /api/* /healthz /readyz
 	handle @backend {
 		reverse_proxy fluxgate:8080 {
 			flush_interval -1
