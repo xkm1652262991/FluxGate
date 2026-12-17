@@ -117,7 +117,7 @@ func (h *RelayHandler) executeMultimodalFailover(
 				h.cleanupPreResponseAbort(adm.reqID, tenant.ID, key.ID, ch, spec.endpoint, actualModel, spec.model, false, reservedQuota, retryCount, adm.reqStart, "client_canceled", spec.reqSummary, attempts)
 				return
 			}
-			h.balancer.ReportFailure(ch.ID, http.StatusBadGateway, 0, false)
+			h.balancer.ReportModelFailure(ch.ID, spec.model, http.StatusBadGateway, 0, false)
 			attempts = append(attempts, domain.AttemptTrace{
 				Attempt: attempt + 1, ChannelID: ch.ID, Provider: ch.ProviderType, Model: actualModel,
 				StatusCode: http.StatusBadGateway, LatencyMs: int(time.Since(attemptStart).Milliseconds()), Error: domain.SanitizeTraceText(doErr.Error(), 240),
@@ -147,7 +147,7 @@ func (h *RelayHandler) executeMultimodalFailover(
 			}
 
 			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-			h.balancer.ReportFailure(ch.ID, resp.StatusCode, retryAfter, false)
+			h.balancer.ReportModelFailure(ch.ID, spec.model, resp.StatusCode, retryAfter, false)
 			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired {
 				reason := fmt.Sprintf("upstream returned %d", resp.StatusCode)
 				_ = h.channelRepo.MarkHardTripped(context.Background(), ch.ID, reason)
@@ -236,12 +236,12 @@ func (h *RelayHandler) HandleImageGenerations(w http.ResponseWriter, r *http.Req
 			respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxImageResponseBytes))
 			latencyMs := int(time.Since(attemptStart).Milliseconds())
 			if readErr != nil {
-				h.balancer.ReportFailure(ch.ID, http.StatusBadGateway, 0, false)
+				h.balancer.ReportModelFailure(ch.ID, req.Model, http.StatusBadGateway, 0, false)
 				h.finishFailedRequest(w, reqID, adm.tenant.ID, adm.key.ID, "/v1/images/generations", req.Model, false, adm.reservedQuota, retryCount, reqStart, reqSummary, attempts, domain.ErrUpstreamFailure("failed to read upstream image response", readErr))
 				return
 			}
 			// Non-streaming image generation latency must not pollute streaming TTFT or trip L3 SlowTTFTMs.
-			h.balancer.ReportSuccess(ch.ID, 0, 0)
+			h.balancer.ReportModelSuccess(ch.ID, req.Model, 0, 0)
 
 			actualImages := n
 			var parsedImg domain.ImageGenerationResponse
@@ -331,9 +331,9 @@ func (h *RelayHandler) HandleAudioSpeech(w http.ResponseWriter, r *http.Request)
 			}
 			totalMs := int(time.Since(attemptStart).Milliseconds())
 			if copyErr != nil {
-				h.balancer.ReportFailure(ch.ID, http.StatusBadGateway, 0, false)
+				h.balancer.ReportModelFailure(ch.ID, req.Model, http.StatusBadGateway, 0, false)
 			} else {
-				h.balancer.ReportSuccess(ch.ID, float64(ttftMs), 0)
+				h.balancer.ReportModelSuccess(ch.ID, req.Model, float64(ttftMs), 0)
 			}
 
 			costQuota := CalculateTTSQuota(adm.pricing, adm.tenant.TierGroup, charCount)
@@ -423,12 +423,12 @@ func (h *RelayHandler) HandleAudioTranscriptions(w http.ResponseWriter, r *http.
 			respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxTranscriptionRespBytes))
 			latencyMs := int(time.Since(attemptStart).Milliseconds())
 			if readErr != nil {
-				h.balancer.ReportFailure(ch.ID, http.StatusBadGateway, 0, false)
+				h.balancer.ReportModelFailure(ch.ID, model, http.StatusBadGateway, 0, false)
 				h.finishFailedRequest(w, reqID, adm.tenant.ID, adm.key.ID, "/v1/audio/transcriptions", model, false, adm.reservedQuota, retryCount, reqStart, reqSummary, attempts, domain.ErrUpstreamFailure("failed to read transcription response", readErr))
 				return
 			}
 			// Non-streaming transcription latency must not pollute streaming TTFT or trip L3 SlowTTFTMs.
-			h.balancer.ReportSuccess(ch.ID, 0, 0)
+			h.balancer.ReportModelSuccess(ch.ID, model, 0, 0)
 
 			actualSec := math.Max(1.0, float64(audioBytes)/16000.0)
 			var parsedSTT domain.AudioTranscriptionResponse

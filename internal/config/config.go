@@ -32,6 +32,7 @@ type ServerConfig struct {
 	IdleTimeoutSec           int    `yaml:"idle_timeout_sec"`
 	UpstreamHeaderTimeoutSec int    `yaml:"upstream_header_timeout_sec"`
 	StreamIdleTimeoutSec     int    `yaml:"stream_idle_timeout_sec"`
+	ShutdownTimeoutSec       int    `yaml:"shutdown_timeout_sec"`
 }
 
 // Address returns host:port listen address.
@@ -63,6 +64,14 @@ func (s ServerConfig) StreamIdleTimeout() time.Duration {
 		return 45 * time.Second
 	}
 	return time.Duration(s.StreamIdleTimeoutSec) * time.Second
+}
+
+// ShutdownTimeout returns the graceful HTTP shutdown drain grace period.
+func (s ServerConfig) ShutdownTimeout() time.Duration {
+	if s.ShutdownTimeoutSec <= 0 {
+		return 30 * time.Second
+	}
+	return time.Duration(s.ShutdownTimeoutSec) * time.Second
 }
 
 // MySQLConfig configures database connectivity and pooling.
@@ -119,6 +128,7 @@ func DefaultConfig() *Config {
 			IdleTimeoutSec:           120,
 			UpstreamHeaderTimeoutSec: 180,
 			StreamIdleTimeoutSec:     45,
+			ShutdownTimeoutSec:       30,
 		},
 		MySQL: MySQLConfig{
 			DSN:                "root:fluxgate_root@tcp(127.0.0.1:3306)/fluxgate?charset=utf8mb4&parseTime=True&loc=Local",
@@ -204,6 +214,13 @@ func (c *Config) applyEnvOverrides() error {
 			return fmt.Errorf("invalid FLUXGATE_STREAM_IDLE_TIMEOUT_SEC %q", v)
 		}
 		c.Server.StreamIdleTimeoutSec = sec
+	}
+	if v := strings.TrimSpace(os.Getenv("FLUXGATE_SHUTDOWN_TIMEOUT_SEC")); v != "" {
+		sec, err := strconv.Atoi(v)
+		if err != nil || sec <= 0 {
+			return fmt.Errorf("invalid FLUXGATE_SHUTDOWN_TIMEOUT_SEC %q", v)
+		}
+		c.Server.ShutdownTimeoutSec = sec
 	}
 	if v := strings.TrimSpace(os.Getenv("FLUXGATE_MYSQL_DSN")); v != "" {
 		c.MySQL.DSN = v

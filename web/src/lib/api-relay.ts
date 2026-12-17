@@ -1,0 +1,660 @@
+import type {
+  AudioTranscriptionResponse,
+  ChatMessage,
+  EmbeddingResponse,
+  ImageGenerationResponse,
+  RerankResponse,
+  StreamTelemetry,
+  ToolCall,
+} from "./types";
+import { API_BASE, ApiError, getSavedPlaygroundKey, setSavedPlaygroundKey } from "./api-client";
+import {
+  createAPIKey,
+  createChannel,
+  listAPIKeys,
+  listChannels,
+  listTenants,
+} from "./api-admin";
+
+export function calculateEstimatedQuota(
+  model: string,
+  tierGroup: string,
+  promptTokens: number,
+  completionTokens: number,
+): number {
+  if (promptTokens <= 0 && completionTokens <= 0) return 0;
+  const m = model.toLowerCase();
+  let modelMult = 1.0;
+  if (m.includes("claude-3-5-sonnet") || m.includes("claude-3-7-sonnet")) modelMult = 3.0;
+  else if (m.includes("gpt-4o-mini") || m.includes("deepseek") || m.includes("flash")) modelMult = 0.5;
+  else if (m.includes("gpt-4o") || m.includes("gpt-4")) modelMult = 2.5;
+
+  let groupMult = 1.0;
+  const g = tierGroup.toLowerCase();
+  if (g === "enterprise") groupMult = 0.8;
+  else if (g === "vip") groupMult = 0.9;
+
+  const raw = ((promptTokens * 500) / 1000 + (completionTokens * 1500) / 1000) * modelMult * groupMult;
+  return Math.max(1, Math.ceil(raw));
+}
+
+export async function streamChatCompletion(params: {
+  apiKey: string;
+  model: string;
+  messages: ChatMessage[];
+  stream: boolean;
+  maxTokens?: number;
+  tools?: unknown[];
+  mockHeaders?: Record<string, string>;
+  signal?: AbortSignal;
+  onDelta: (deltaText: string) => void;
+  onReasoningDelta?: (reasoningText: string) => void;
+  onToolCalls?: (toolCalls: ToolCall[]) => void;
+  onTelemetry: (telemetry: StreamTelemetry) => void;
+}): Promise<StreamTelemetry> {
+  const startedAt = performance.now();
+  const telemetry: StreamTelemetry = {
+    phase: "reserving",
+    requestId: "",
+    channelId: 0,
+    provider: "",
+    retryCount: 0,
+    ttftMs: 0,
+    tpotMs: 0,
+    totalElapsedMs: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    reservedQuota: 0,
+    settledQuota: 0,
+    refundedQuota: 0,
+  };
+  params.onTelemetry({ ...telemetry });
+
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${params.apiKey.trim()}`,
+    ...(params.mockHeaders || {}),
+  };
+
+  const body: Record<string, unknown> = {
+    model: params.model,
+    messages: params.messages.map((m) => ({
+      role: m.role,
+      content: m.content,
+      ...(m.tool_calls && m.tool_calls.length > 0 ? { tool_calls: m.tool_calls } : {}),
+    })),
+    stream: params.stream,
+  };
+  if (params.stream) {
+    body.stream_options = { include_usage: true };
+  }
+  if (params.maxTokens && params.maxTokens > 0) {
+    body.max_tokens = params.maxTokens;
+  }
+  if (params.tools && params.tools.length > 0) {
+    body.tools = params.tools;
+  }
+
+  const resp = await fetch(`${API_BASE}/v1/chat/completions`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+    signal: params.signal,
+  });
+
+  telemetry.requestId = resp.headers.get("X-FluxGate-Request-Id") || "";
+  telemetry.channelId = Number(resp.headers.get("X-FluxGate-Channel-Id") || 0);
+  telemetry.provider = resp.headers.get("X-FluxGate-Provider") || "";
+  telemetry.retryCount = Number(resp.headers.get("X-FluxGate-Retry-Count") || 0);
+  telemetry.ttftMs = Number(resp.headers.get("X-FluxGate-TTFT-Ms") || 0);
+  telemetry.reservedQuota = Number(resp.headers.get("X-FluxGate-Reserved-Quota") || 0);
+
+  if (!resp.ok) {
+    const errText = await resp.text();
+    let msg = `HTTP ${resp.status}`;
+    try {
+      const parsed = JSON.parse(errText) as { error?: { message?: string } };
+      msg = parsed.error?.message || msg;
+    } catch {
+      if (errText) msg = errText;
+    }
+    telemetry.phase = "error";
+    telemetry.errorMessage = msg;
+    telemetry.totalElapsedMs = Math.round(performance.now() - startedAt);
+    params.onTelemetry({ ...telemetry });
+    throw new Error(msg);
+  }
+
+  if (!params.stream) {
+    const data = (await resp.json()) as {
+      choices?: Array<{
+        message?: { content?: string; reasoning_content?: string; tool_calls?: ToolCall[] };
+      }>;
+      usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+    };
+    const msgObj = data.choices?.[0]?.message;
+    if (msgObj?.reasoning_content && params.onReasoningDelta) {
+      params.onReasoningDelta(msgObj.reasoning_content);
+    }
+    if (msgObj?.tool_calls && msgObj.tool_calls.length > 0 && params.onToolCalls) {
+      params.onToolCalls(msgObj.tool_calls);
+    }
+    const text = msgObj?.content || "";
+    if (text) params.onDelta(text);
+    telemetry.promptTokens = data.usage?.prompt_tokens || 0;
+    telemetry.completionTokens = data.usage?.completion_tokens || 0;
+    telemetry.totalTokens = data.usage?.total_tokens || telemetry.promptTokens + telemetry.completionTokens;
+    telemetry.totalElapsedMs = Math.round(performance.now() - startedAt);
+    telemetry.settledQuota = calculateEstimatedQuota(params.model, "default", telemetry.promptTokens, telemetry.completionTokens);
+    telemetry.refundedQuota = Math.max(0, telemetry.reservedQuota - telemetry.settledQuota);
+    telemetry.phase = "settled";
+    params.onTelemetry({ ...telemetry });
+    return telemetry;
+  }
+
+  telemetry.phase = "streaming";
+  params.onTelemetry({ ...telemetry });
+
+  const reader = resp.body?.getReader();
+  if (!reader) {
+    throw new Error("当前浏览器响应不支持流式读取");
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let firstDeltaAt = 0;
+  let chunkCount = 0;
+  const toolAcc: Record<number, ToolCall> = {};
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? "";
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === "[DONE]") continue;
+
+      interface SSEChunkPayload {
+        error?: { message?: string };
+        choices?: Array<{
+          delta?: { content?: string; reasoning_content?: string; tool_calls?: ToolCall[] };
+        }>;
+        usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+      }
+      let chunk: SSEChunkPayload | null = null;
+      try {
+        chunk = JSON.parse(payload) as SSEChunkPayload;
+      } catch {
+        continue;
+      }
+      if (!chunk) continue;
+      if (chunk.error?.message) {
+        telemetry.phase = "error";
+        telemetry.errorMessage = chunk.error.message;
+        telemetry.totalElapsedMs = Math.round(performance.now() - startedAt);
+        params.onTelemetry({ ...telemetry });
+        throw new Error(chunk.error.message);
+      }
+
+      const d = chunk.choices?.[0]?.delta;
+      const reasoningDelta = d?.reasoning_content || "";
+      if (reasoningDelta && params.onReasoningDelta) {
+        if (firstDeltaAt === 0) firstDeltaAt = performance.now();
+        chunkCount++;
+        params.onReasoningDelta(reasoningDelta);
+      }
+      if (d?.tool_calls && d.tool_calls.length > 0 && params.onToolCalls) {
+        if (firstDeltaAt === 0) firstDeltaAt = performance.now();
+        chunkCount++;
+        for (const tc of d.tool_calls) {
+          const idx = tc.index ?? 0;
+          const prev = toolAcc[idx] || {
+            index: idx,
+            id: tc.id || "",
+            type: tc.type || "function",
+            function: { name: "", arguments: "" },
+          };
+          if (tc.id) prev.id = tc.id;
+          if (tc.type) prev.type = tc.type;
+          if (tc.function?.name) prev.function.name = (prev.function.name || "") + tc.function.name;
+          if (tc.function?.arguments) prev.function.arguments = (prev.function.arguments || "") + tc.function.arguments;
+          toolAcc[idx] = prev;
+        }
+        params.onToolCalls(Object.values(toolAcc));
+      }
+
+      const delta = d?.content || "";
+      if (delta) {
+        if (firstDeltaAt === 0) {
+          firstDeltaAt = performance.now();
+          if (telemetry.ttftMs === 0) {
+            telemetry.ttftMs = Math.round(firstDeltaAt - startedAt);
+          }
+        }
+        chunkCount++;
+        params.onDelta(delta);
+      }
+      if (chunk.usage) {
+        telemetry.promptTokens = chunk.usage.prompt_tokens;
+        telemetry.completionTokens = chunk.usage.completion_tokens;
+        telemetry.totalTokens = chunk.usage.total_tokens;
+      }
+      const elapsedGen = firstDeltaAt > 0 ? performance.now() - firstDeltaAt : 0;
+      telemetry.totalElapsedMs = Math.round(performance.now() - startedAt);
+      const denom = telemetry.completionTokens > 0 ? telemetry.completionTokens : chunkCount;
+      telemetry.tpotMs = denom > 0 && elapsedGen > 0 ? Number((elapsedGen / denom).toFixed(1)) : 0;
+      params.onTelemetry({ ...telemetry });
+    }
+  }
+
+  telemetry.totalElapsedMs = Math.round(performance.now() - startedAt);
+  if (telemetry.completionTokens === 0 && chunkCount > 0) {
+    telemetry.completionTokens = chunkCount;
+    telemetry.totalTokens = telemetry.promptTokens + telemetry.completionTokens;
+  }
+  telemetry.settledQuota = calculateEstimatedQuota(params.model, "default", telemetry.promptTokens, telemetry.completionTokens);
+  telemetry.refundedQuota = Math.max(0, telemetry.reservedQuota - telemetry.settledQuota);
+  telemetry.phase = "settled";
+  params.onTelemetry({ ...telemetry });
+  return telemetry;
+}
+
+export async function callEmbeddings(params: {
+  apiKey: string;
+  model: string;
+  input: string[];
+}): Promise<{ data: EmbeddingResponse; requestId: string; channelId: number; provider: string; ttftMs: number; reservedQuota: number }> {
+  const resp = await fetch(`${API_BASE}/v1/embeddings`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${params.apiKey.trim()}`,
+    },
+    body: JSON.stringify({ model: params.model, input: params.input }),
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(text || `HTTP ${resp.status}`);
+  }
+  return {
+    data: JSON.parse(text) as EmbeddingResponse,
+    requestId: resp.headers.get("X-FluxGate-Request-Id") || "",
+    channelId: Number(resp.headers.get("X-FluxGate-Channel-Id") || 0),
+    provider: resp.headers.get("X-FluxGate-Provider") || "",
+    ttftMs: Number(resp.headers.get("X-FluxGate-TTFT-Ms") || 0),
+    reservedQuota: Number(resp.headers.get("X-FluxGate-Reserved-Quota") || 0),
+  };
+}
+
+export async function callRerank(params: {
+  apiKey: string;
+  model: string;
+  query: string;
+  documents: string[];
+  topN?: number;
+}): Promise<{ data: RerankResponse; requestId: string; channelId: number; provider: string; ttftMs: number; reservedQuota: number }> {
+  const resp = await fetch(`${API_BASE}/v1/rerank`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${params.apiKey.trim()}`,
+    },
+    body: JSON.stringify({
+      model: params.model,
+      query: params.query,
+      documents: params.documents,
+      top_n: params.topN || params.documents.length,
+      return_documents: true,
+    }),
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(text || `HTTP ${resp.status}`);
+  }
+  return {
+    data: JSON.parse(text) as RerankResponse,
+    requestId: resp.headers.get("X-FluxGate-Request-Id") || "",
+    channelId: Number(resp.headers.get("X-FluxGate-Channel-Id") || 0),
+    provider: resp.headers.get("X-FluxGate-Provider") || "",
+    ttftMs: Number(resp.headers.get("X-FluxGate-TTFT-Ms") || 0),
+    reservedQuota: Number(resp.headers.get("X-FluxGate-Reserved-Quota") || 0),
+  };
+}
+
+export async function streamAnthropicMessages(params: {
+  apiKey: string;
+  model: string;
+  system?: string;
+  messages: Array<{ role: "user" | "assistant"; content: string }>;
+  stream: boolean;
+  maxTokens?: number;
+  signal?: AbortSignal;
+  onDelta: (deltaText: string) => void;
+  onReasoningDelta?: (reasoningText: string) => void;
+  onTelemetry: (telemetry: StreamTelemetry) => void;
+}): Promise<StreamTelemetry> {
+  const startedAt = performance.now();
+  const telemetry: StreamTelemetry = {
+    phase: "reserving",
+    requestId: "",
+    channelId: 0,
+    provider: "",
+    retryCount: 0,
+    ttftMs: 0,
+    tpotMs: 0,
+    totalElapsedMs: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    reservedQuota: 0,
+    settledQuota: 0,
+    refundedQuota: 0,
+  };
+  params.onTelemetry({ ...telemetry });
+
+  const body: Record<string, unknown> = {
+    model: params.model,
+    max_tokens: params.maxTokens && params.maxTokens > 0 ? params.maxTokens : 512,
+    stream: params.stream,
+    messages: params.messages,
+  };
+  if (params.system?.trim()) {
+    body.system = params.system.trim();
+  }
+
+  const resp = await fetch(`${API_BASE}/v1/messages`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": params.apiKey.trim(),
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify(body),
+    signal: params.signal,
+  });
+
+  telemetry.requestId = resp.headers.get("X-FluxGate-Request-Id") || "";
+  telemetry.channelId = Number(resp.headers.get("X-FluxGate-Channel-Id") || 0);
+  telemetry.provider = resp.headers.get("X-FluxGate-Provider") || "";
+  telemetry.retryCount = Number(resp.headers.get("X-FluxGate-Retry-Count") || 0);
+  telemetry.ttftMs = Number(resp.headers.get("X-FluxGate-TTFT-Ms") || 0);
+  telemetry.reservedQuota = Number(resp.headers.get("X-FluxGate-Reserved-Quota") || 0);
+
+  if (!resp.ok) {
+    const errText = await resp.text();
+    let msg = `HTTP ${resp.status}`;
+    try {
+      const parsed = JSON.parse(errText) as { error?: { message?: string } };
+      msg = parsed.error?.message || msg;
+    } catch {
+      if (errText) msg = errText;
+    }
+    telemetry.phase = "error";
+    telemetry.errorMessage = msg;
+    telemetry.totalElapsedMs = Math.round(performance.now() - startedAt);
+    params.onTelemetry({ ...telemetry });
+    throw new Error(msg);
+  }
+
+  if (!params.stream) {
+    const data = (await resp.json()) as {
+      content?: Array<{ type: string; text?: string; thinking?: string }>;
+      usage?: { input_tokens?: number; output_tokens?: number };
+    };
+    for (const blk of data.content || []) {
+      if (blk.type === "thinking" && blk.thinking && params.onReasoningDelta) {
+        params.onReasoningDelta(blk.thinking);
+      } else if (blk.type === "text" && blk.text) {
+        params.onDelta(blk.text);
+      }
+    }
+    telemetry.promptTokens = data.usage?.input_tokens || 0;
+    telemetry.completionTokens = data.usage?.output_tokens || 0;
+    telemetry.totalTokens = telemetry.promptTokens + telemetry.completionTokens;
+    telemetry.totalElapsedMs = Math.round(performance.now() - startedAt);
+    telemetry.settledQuota = calculateEstimatedQuota(params.model, "default", telemetry.promptTokens, telemetry.completionTokens);
+    telemetry.refundedQuota = Math.max(0, telemetry.reservedQuota - telemetry.settledQuota);
+    telemetry.phase = "settled";
+    params.onTelemetry({ ...telemetry });
+    return telemetry;
+  }
+
+  telemetry.phase = "streaming";
+  params.onTelemetry({ ...telemetry });
+
+  const reader = resp.body?.getReader();
+  if (!reader) {
+    throw new Error("当前浏览器响应不支持流式读取");
+  }
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let firstDeltaAt = 0;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? "";
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (!payload) continue;
+
+      let ev: {
+        type?: string;
+        message?: { usage?: { input_tokens?: number } };
+        delta?: { type?: string; text?: string; thinking?: string };
+        usage?: { output_tokens?: number };
+        error?: { message?: string };
+      } | null = null;
+      try {
+        ev = JSON.parse(payload);
+      } catch {
+        continue;
+      }
+      if (!ev) continue;
+      if (ev.type === "error" || ev.error?.message) {
+        throw new Error(ev.error?.message || "Anthropic SSE stream error");
+      }
+      if (ev.type === "message_start" && ev.message?.usage?.input_tokens) {
+        telemetry.promptTokens = ev.message.usage.input_tokens;
+      } else if (ev.type === "content_block_delta" && ev.delta) {
+        if (firstDeltaAt === 0) {
+          firstDeltaAt = performance.now();
+          if (telemetry.ttftMs === 0) {
+            telemetry.ttftMs = Math.round(firstDeltaAt - startedAt);
+          }
+        }
+        if (ev.delta.type === "thinking_delta" && ev.delta.thinking && params.onReasoningDelta) {
+          params.onReasoningDelta(ev.delta.thinking);
+        } else if (ev.delta.type === "text_delta" && ev.delta.text) {
+          params.onDelta(ev.delta.text);
+        }
+      } else if (ev.type === "message_delta" && ev.usage?.output_tokens !== undefined) {
+        telemetry.completionTokens = ev.usage.output_tokens;
+      }
+      telemetry.totalTokens = telemetry.promptTokens + telemetry.completionTokens;
+      telemetry.totalElapsedMs = Math.round(performance.now() - startedAt);
+      const elapsedGen = firstDeltaAt > 0 ? performance.now() - firstDeltaAt : 0;
+      telemetry.tpotMs =
+        telemetry.completionTokens > 0 && elapsedGen > 0
+          ? Number((elapsedGen / telemetry.completionTokens).toFixed(1))
+          : 0;
+      params.onTelemetry({ ...telemetry });
+    }
+  }
+
+  telemetry.totalElapsedMs = Math.round(performance.now() - startedAt);
+  telemetry.settledQuota = calculateEstimatedQuota(params.model, "default", telemetry.promptTokens, telemetry.completionTokens);
+  telemetry.refundedQuota = Math.max(0, telemetry.reservedQuota - telemetry.settledQuota);
+  telemetry.phase = "settled";
+  params.onTelemetry({ ...telemetry });
+  return telemetry;
+}
+
+export async function callImageGenerations(params: {
+  apiKey: string;
+  model: string;
+  prompt: string;
+  n: number;
+  size: string;
+  quality: string;
+}): Promise<{ data: ImageGenerationResponse; requestId: string; channelId: number; provider: string; ttftMs: number; reservedQuota: number }> {
+  const resp = await fetch(`${API_BASE}/v1/images/generations`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${params.apiKey.trim()}`,
+    },
+    body: JSON.stringify({
+      model: params.model,
+      prompt: params.prompt,
+      n: params.n,
+      size: params.size,
+      quality: params.quality,
+      response_format: "url",
+    }),
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(text || `HTTP ${resp.status}`);
+  }
+  return {
+    data: JSON.parse(text) as ImageGenerationResponse,
+    requestId: resp.headers.get("X-FluxGate-Request-Id") || "",
+    channelId: Number(resp.headers.get("X-FluxGate-Channel-Id") || 0),
+    provider: resp.headers.get("X-FluxGate-Provider") || "",
+    ttftMs: Number(resp.headers.get("X-FluxGate-TTFT-Ms") || 0),
+    reservedQuota: Number(resp.headers.get("X-FluxGate-Reserved-Quota") || 0),
+  };
+}
+
+export async function callAudioSpeech(params: {
+  apiKey: string;
+  model: string;
+  input: string;
+  voice: string;
+}): Promise<{ blob: Blob; contentType: string; requestId: string; channelId: number; provider: string; ttftMs: number; reservedQuota: number }> {
+  const resp = await fetch(`${API_BASE}/v1/audio/speech`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${params.apiKey.trim()}`,
+    },
+    body: JSON.stringify({
+      model: params.model,
+      input: params.input,
+      voice: params.voice,
+    }),
+  });
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(errText || `HTTP ${resp.status}`);
+  }
+  return {
+    blob: await resp.blob(),
+    contentType: resp.headers.get("Content-Type") || "audio/wav",
+    requestId: resp.headers.get("X-FluxGate-Request-Id") || "",
+    channelId: Number(resp.headers.get("X-FluxGate-Channel-Id") || 0),
+    provider: resp.headers.get("X-FluxGate-Provider") || "",
+    ttftMs: Number(resp.headers.get("X-FluxGate-TTFT-Ms") || 0),
+    reservedQuota: Number(resp.headers.get("X-FluxGate-Reserved-Quota") || 0),
+  };
+}
+
+export async function callAudioTranscriptions(params: {
+  apiKey: string;
+  model: string;
+  file: Blob;
+  filename: string;
+}): Promise<{ data: AudioTranscriptionResponse; requestId: string; channelId: number; provider: string; ttftMs: number; reservedQuota: number }> {
+  const form = new FormData();
+  form.append("model", params.model);
+  form.append("response_format", "verbose_json");
+  form.append("file", params.file, params.filename);
+
+  const resp = await fetch(`${API_BASE}/v1/audio/transcriptions`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${params.apiKey.trim()}`,
+    },
+    body: form,
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(text || `HTTP ${resp.status}`);
+  }
+  return {
+    data: JSON.parse(text) as AudioTranscriptionResponse,
+    requestId: resp.headers.get("X-FluxGate-Request-Id") || "",
+    channelId: Number(resp.headers.get("X-FluxGate-Channel-Id") || 0),
+    provider: resp.headers.get("X-FluxGate-Provider") || "",
+    ttftMs: Number(resp.headers.get("X-FluxGate-TTFT-Ms") || 0),
+    reservedQuota: Number(resp.headers.get("X-FluxGate-Reserved-Quota") || 0),
+  };
+}
+
+export async function bootstrapDemoTopology(): Promise<{ rawKey: string; channelsCreated: number }> {
+  const existingChannels = await listChannels();
+  let created = 0;
+  if (existingChannels.length === 0) {
+    await createChannel({
+      name: "mock-openai-primary",
+      provider_type: "openai",
+      base_url: "http://127.0.0.1:19090",
+      api_key: "sk-mock-openai-primary",
+      models: [
+        "gpt-4o",
+        "gpt-4o-mini",
+        "deepseek-chat",
+        "deepseek-reasoner",
+        "text-embedding-3-small",
+        "bge-reranker-v2-m3",
+        "dall-e-3",
+        "gpt-image-1",
+        "tts-1",
+        "tts-1-hd",
+        "whisper-1",
+      ],
+      tier_groups: ["default", "vip", "enterprise"],
+      priority: 10,
+      weight: 100,
+    });
+    await createChannel({
+      name: "mock-claude-backup",
+      provider_type: "anthropic",
+      base_url: "http://127.0.0.1:19090",
+      api_key: "sk-mock-anthropic-backup",
+      models: ["gpt-4o", "claude-3-5-sonnet"],
+      model_mapping: { "gpt-4o": "claude-3-5-sonnet-latest" },
+      tier_groups: ["default", "vip", "enterprise"],
+      priority: 5,
+      weight: 100,
+    });
+    created = 2;
+  }
+
+  const existingKeys = await listAPIKeys(1);
+  let rawKey = getSavedPlaygroundKey();
+  if (!rawKey || existingKeys.length === 0) {
+    const keyRes = await createAPIKey({
+      tenant_id: 1,
+      name: "demo-playground-key",
+      rpm_limit: 300,
+      tpm_limit: 500000,
+      max_inflight: 30,
+    });
+    rawKey = keyRes.raw_key;
+    setSavedPlaygroundKey(rawKey);
+  }
+  return { rawKey, channelsCreated: created };
+}

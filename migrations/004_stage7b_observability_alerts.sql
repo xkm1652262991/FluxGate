@@ -1,12 +1,25 @@
 SET NAMES utf8mb4;
 
--- Stage 7B: Full request trace inspector, Prometheus observability, and built-in Webhook alerting
-ALTER TABLE usage_logs
-    ADD COLUMN endpoint VARCHAR(64) NOT NULL DEFAULT '/v1/chat/completions' COMMENT '请求入口路径' AFTER api_key_id,
-    ADD COLUMN error_detail VARCHAR(1024) NOT NULL DEFAULT '' COMMENT '脱敏错误详情或上游原始报错片段' AFTER error_code,
-    ADD COLUMN request_summary VARCHAR(1024) NOT NULL DEFAULT '' COMMENT '脱敏请求摘要' AFTER error_detail,
-    ADD COLUMN response_summary VARCHAR(1024) NOT NULL DEFAULT '' COMMENT '脱敏响应摘要' AFTER request_summary,
-    ADD COLUMN attempts_json JSON NULL COMMENT '上游多渠道重试与故障转移轨迹' AFTER response_summary;
+-- Stage 7B: Idempotently add request trace inspector columns and built-in Webhook alerting tables
+SET @col_ul_ep := (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'usage_logs' AND column_name = 'endpoint');
+SET @sql_ul_ep := IF(@col_ul_ep = 0, 'ALTER TABLE usage_logs ADD COLUMN endpoint VARCHAR(64) NOT NULL DEFAULT ''/v1/chat/completions'' COMMENT ''请求入口路径'' AFTER api_key_id', 'SELECT 1');
+PREPARE stmt FROM @sql_ul_ep; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @col_ul_ed := (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'usage_logs' AND column_name = 'error_detail');
+SET @sql_ul_ed := IF(@col_ul_ed = 0, 'ALTER TABLE usage_logs ADD COLUMN error_detail VARCHAR(1024) NOT NULL DEFAULT '''' COMMENT ''脱敏错误详情或上游原始报错片段'' AFTER error_code', 'SELECT 1');
+PREPARE stmt FROM @sql_ul_ed; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @col_ul_rs := (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'usage_logs' AND column_name = 'request_summary');
+SET @sql_ul_rs := IF(@col_ul_rs = 0, 'ALTER TABLE usage_logs ADD COLUMN request_summary VARCHAR(1024) NOT NULL DEFAULT '''' COMMENT ''脱敏请求摘要'' AFTER error_detail', 'SELECT 1');
+PREPARE stmt FROM @sql_ul_rs; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @col_ul_resp := (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'usage_logs' AND column_name = 'response_summary');
+SET @sql_ul_resp := IF(@col_ul_resp = 0, 'ALTER TABLE usage_logs ADD COLUMN response_summary VARCHAR(1024) NOT NULL DEFAULT '''' COMMENT ''脱敏响应摘要'' AFTER request_summary', 'SELECT 1');
+PREPARE stmt FROM @sql_ul_resp; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @col_ul_att := (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'usage_logs' AND column_name = 'attempts_json');
+SET @sql_ul_att := IF(@col_ul_att = 0, 'ALTER TABLE usage_logs ADD COLUMN attempts_json JSON NULL COMMENT ''上游多渠道重试与故障转移轨迹'' AFTER response_summary', 'SELECT 1');
+PREPARE stmt FROM @sql_ul_att; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
 CREATE TABLE IF NOT EXISTS alert_rules (
     id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,

@@ -748,13 +748,36 @@ func (v ledgerRepoView) BatchPersistUsage(ctx context.Context, events []domain.U
 			ev.ErrorDetail, ev.RequestSummary, ev.ResponseSummary, attemptsJSON, createdAt,
 		)
 	}
-	logSQL := `INSERT IGNORE INTO usage_logs (
+	// Allow a real settled event to replace an earlier zero-cost 'reconciled' orphan placeholder,
+	// while keeping already-settled usage_logs rows immutable.
+	logSQL := `INSERT INTO usage_logs (
 		request_id, tenant_id, api_key_id, endpoint, channel_id, provider_type,
 		requested_model, actual_model, is_stream, status_code,
 		prompt_tokens, completion_tokens, reserved_quota, cost_quota,
 		ttft_ms, total_latency_ms, retry_count, finish_status, error_code,
 		error_detail, request_summary, response_summary, attempts_json, created_at
-	) VALUES ` + strings.Join(logPlaceholders, ",")
+	) VALUES ` + strings.Join(logPlaceholders, ",") + `
+	ON DUPLICATE KEY UPDATE
+		endpoint         = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(endpoint), endpoint),
+		channel_id       = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(channel_id), channel_id),
+		provider_type    = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(provider_type), provider_type),
+		requested_model  = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(requested_model), requested_model),
+		actual_model     = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(actual_model), actual_model),
+		is_stream        = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(is_stream), is_stream),
+		status_code      = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(status_code), status_code),
+		prompt_tokens    = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(prompt_tokens), prompt_tokens),
+		completion_tokens= IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(completion_tokens), completion_tokens),
+		reserved_quota   = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(reserved_quota), reserved_quota),
+		ttft_ms          = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(ttft_ms), ttft_ms),
+		total_latency_ms = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(total_latency_ms), total_latency_ms),
+		retry_count      = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(retry_count), retry_count),
+		error_code       = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(error_code), error_code),
+		error_detail     = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(error_detail), error_detail),
+		request_summary  = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(request_summary), request_summary),
+		response_summary = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(response_summary), response_summary),
+		attempts_json    = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(attempts_json), attempts_json),
+		cost_quota       = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(cost_quota), cost_quota),
+		finish_status    = IF(finish_status = 'reconciled' AND VALUES(finish_status) <> 'reconciled', VALUES(finish_status), finish_status)`
 	if _, err := tx.ExecContext(ctx, logSQL, logArgs...); err != nil {
 		return err
 	}

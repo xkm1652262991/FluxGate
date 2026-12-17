@@ -90,17 +90,17 @@ FluxGate 的系统管理员（Admin）角色等同于**企业内部架构平台�
   - **现状**：`internal/proxy/relay.go` 调用 `EstimateReserveQuota` 时传入空 `tierGroup`；客户端未传 `max_tokens` 时仅按 `4096` 输出 Token 预扣，长推理输出可击穿余额扣成负数。
   - **改造**：统一传入真实 `tenant.TierGroup` 计算折扣预扣；新增 `MaxAffordableCompletionTokens` 与 `EffectiveAvailableQuota`，当请求未指定 `max_tokens` 时按租户/Key 实时可用余额动态封顶上游 `max_tokens`，兼顾低余额正常放行与防超卖。
 
-### P1：分布式高可用与工程演进（Resilience & Maintainability）
+### P1：分布式高可用与工程演进（Resilience & Maintainability）✅ 已完成
 
-- [ ] **熔断器拆分为双层故障域（Credential/Channel 级 vs Model 级）**
-  - **设计**：凭据/账户级错误（`401 / 402`）继续触发整条 `Credential / Channel` 硬熔断；模型级限流与异常（`429 / 5xx / Slow TTFT`）细化为 `(Channel, Model)` 维度隔离，防止单模型异常连坐同渠道健康模型。
-- [ ] **长流分段续租（`ExtendReserve`）与租约续命**
-  - **设计**：新增 `scripts/lua/quota_extend.lua`，对超长流按块增量追加冻结押金并顺延 `inflight` 租约 TTL；续租失败时主动断开上下游并按已转发估算量结算，彻底消除超长流并发透支与 5 分钟误判孤儿流问题。
-- [ ] **修复 `SyncAPIKeyLimit` 覆写冻结余额与 Reconciler 并发选主**
-  - **设计**：`internal/quota/manager.go` 中调整 Key 限额时必须扣除当前 `frozen` 余额（采用差量调整而非绝对值覆写）；`internal/quota/reconciler.go` 增加基于 Redis 的分布式锁避免多节点重复扫描，并将孤儿释放写入独立对账表/事件而非抢占 `usage_logs.uk_request_id`。
-- [ ] **Redis 异常恢复窗口的分级降级 + 定时账单对账自愈**
-  - **设计**：保留 Redis AOF（`everysec`）保证高可用不整站停服；当检测到 Redis 重建哨兵丢失且 Kafka 存在消费 Lag 时，按租户安全水位线（`MySQL_avail` 对比积压期最大漏算敞口）分级处理——余额充裕租户直接全速放行，高危边缘租户临时降级（压低单次 `max_tokens` 上限 + 限制并发 `max_inflight = 1` 或短时 `503`），再通过后台定时对账核销 `quota_ledger` 与 Redis 差额。
-- [ ] **优雅停机排干 WAL 与数据库迁移自动化**
-  - **设计**：`KafkaPipeline.Close()` 增加超时内排干本地 WAL 与消费位点提交；适当延长 HTTP 优雅停机宽限期以保护活跃 SSE 流；引入 `schema_migrations` 版本表与启动/部署前自动幂等迁移命令。
-- [ ] **拆分超大单文件，降低维护复杂度**
-  - **设计**：按职责拆分 `internal/proxy/relay.go`（鉴权准入 / 重试调度 / 流式转发 / 非流式转发）、`internal/control/handler.go`（按资源分文件）及 `web/src/lib/api.ts`。
+- [x] **熔断器拆分为双层故障域（Credential/Channel 级 vs Model 级）**
+  - **实现**：`internal/balancer/breaker.go` 与 `router.go` 新增 `ReportModelSuccess/Failure` 与 `(Channel, Model)` 子熔断表：`401 / 402` 触发整条 Channel 硬熔断；`429 / 5xx / Slow TTFT` 仅隔离单个 `(Channel, Model)` 并通过 Redis `fg:breaker:ch:<id>:m:<model>` + Pub/Sub 集群同步，`RuntimeStats` 同步暴露 `model_breakers`。
+- [x] **长流分段续租（`ExtendReserve`）与租约续命**
+  - **实现**：新增 `scripts/lua/quota_extend.lua` 与 `QuotaManager.ExtendReserve`，在 `internal/proxy/stream.go` 流式循环中按 2K Token 估算增量冻结押金并按半租约周期续命 TTL；余额耗尽时主动断开上下游并按已转发量结算。
+- [x] **修复 `SyncAPIKeyLimit` 覆写冻结余额与 Reconciler 并发选主**
+  - **实现**：`internal/quota/manager.go` 中 `syncKeyIfExistsScript` 改为扣减当前 `frozen` 后回写 `net_avail`；`internal/quota/reconciler.go` 增加 `fg:q:reconciler:lock` Redis 分布式领导者锁；`mysql/memory` 的 `BatchPersistUsage` 改为允许延迟到达的真实结算事件升级 `reconciled` 零费占位行。
+- [x] **Redis 异常恢复窗口的分级降级 + 定时账单对账自愈**
+  - **实现**：引入 `fg:q:sentinel` 重启探测哨兵、`BillingLag` 实时积压接口与 `EvaluateRecoveryDegradation`：仅对余额低于最大敞口的边缘租户临时降级压低 `max_tokens`（附 `X-FluxGate-Quota-Degraded: true`），高余额租户全速放行；Reconciler 新增 `HealDriftOnce` 在 Lag 归零后自动修复 Redis/MySQL 余额差额。
+- [x] **优雅停机排干 WAL 与数据库迁移自动化**
+  - **实现**：`KafkaPipeline.Close()` 停机排干本地磁盘 WAL 并等待消费者提交末批 offset；`cmd/fluxgate/main.go` 停机宽限期默认放宽至 `30s`（`FLUXGATE_SHUTDOWN_TIMEOUT_SEC`）；新增 `migrations/embed.go` + `internal/repo/mysql/migrate.go`（`GET_LOCK` 并发保护 + `schema_migrations` 版本表 + `003`/`004` 幂等化）。
+- [x] **拆分超大单文件，降低维护复杂度**
+  - **实现**：`internal/proxy/relay.go` 拆为 `relay.go` / `admission.go` / `stream.go`；`internal/control/handler.go` 拆为 `handler.go` / `tenants_keys.go` / `channels_observability.go`；`web/src/lib/api.ts` 拆为 `api-client.ts` / `api-admin.ts` / `api-relay.ts`（`api.ts` 保留 barrel 重导出零破坏）。

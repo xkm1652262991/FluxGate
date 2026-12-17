@@ -21,6 +21,11 @@ type FlushableSink interface {
 	Flush(ctx context.Context) error
 }
 
+// LagReporter exposes unpersisted billing backlog for recovery degradation and balance drift checks.
+type LagReporter interface {
+	BillingLag(ctx context.Context) (pendingEvents int64, lagDuration time.Duration)
+}
+
 type pipelineItem struct {
 	ev    *domain.UsageSettledEvent
 	flush chan struct{}
@@ -126,6 +131,22 @@ func (p *EmbeddedPipeline) Flush(ctx context.Context) error {
 	return err
 }
 
+func (p *EmbeddedPipeline) BillingLag(_ context.Context) (int64, time.Duration) {
+	var queued int64
+	for _, q := range p.queues {
+		queued += int64(len(q))
+	}
+	if p.wal != nil {
+		if n, err := p.wal.PendingCount(); err == nil {
+			queued += int64(n)
+		}
+	}
+	if queued <= 0 {
+		return 0, 0
+	}
+	return queued, p.flushInterval
+}
+
 func (p *EmbeddedPipeline) Close() error {
 	if !p.closed.CompareAndSwap(false, true) {
 		return nil
@@ -211,9 +232,13 @@ type KafkaPipeline struct {
 	flushInterval time.Duration
 	writeTimeout  time.Duration
 
-	queue  chan pipelineItem
-	closed atomic.Bool
-	wg     sync.WaitGroup
+	queue         chan pipelineItem
+	closed        atomic.Bool
+	wg            sync.WaitGroup
+	consumerWg    sync.WaitGroup
+	publishedCnt  atomic.Int64
+	persistedCnt  atomic.Int64
+	oldestLagNano atomic.Int64
 }
 
 // KafkaOption customizes KafkaPipeline behavior (mainly timeouts in tests).
@@ -300,6 +325,8 @@ func (k *KafkaPipeline) Publish(_ context.Context, ev *domain.UsageSettledEvent)
 	if ev == nil {
 		return nil
 	}
+	k.publishedCnt.Add(1)
+	k.oldestLagNano.CompareAndSwap(0, time.Now().UnixNano())
 	if k.closed.Load() {
 		return k.wal.Append(ev)
 	}
@@ -309,6 +336,32 @@ func (k *KafkaPipeline) Publish(_ context.Context, ev *domain.UsageSettledEvent)
 	default:
 		return k.wal.Append(ev)
 	}
+}
+
+// BillingLag reports estimated unpersisted billing events across memory queue, WAL, and Kafka consumer.
+func (k *KafkaPipeline) BillingLag(_ context.Context) (int64, time.Duration) {
+	pending := k.publishedCnt.Load() - k.persistedCnt.Load()
+	if pending < 0 {
+		pending = 0
+	}
+	if k.wal != nil {
+		if walCnt, err := k.wal.PendingCount(); err == nil && int64(walCnt) > pending {
+			pending = int64(walCnt)
+		}
+	}
+	if pending == 0 {
+		k.oldestLagNano.Store(0)
+		return 0, 0
+	}
+	startNano := k.oldestLagNano.Load()
+	if startNano <= 0 {
+		return pending, k.flushInterval
+	}
+	lagDur := time.Since(time.Unix(0, startNano))
+	if lagDur < 0 {
+		lagDur = 0
+	}
+	return pending, lagDur
 }
 
 func (k *KafkaPipeline) Flush(ctx context.Context) error {
@@ -329,13 +382,60 @@ func (k *KafkaPipeline) Flush(ctx context.Context) error {
 	}
 }
 
+// Close gracefully drains in-memory producer queues, flushes disk WAL (via Kafka with direct-repo fallback),
+// and waits boundedly for the consumer worker to commit its final batch.
 func (k *KafkaPipeline) Close() error {
 	if !k.closed.CompareAndSwap(false, true) {
 		return nil
 	}
 	close(k.queue)
 	k.wg.Wait()
-	return k.writer.Close()
+
+	var drainErr error
+	if k.wal != nil {
+		drained, err := k.wal.Drain(k.batchSize, func(evs []domain.UsageSettledEvent) error {
+			msgs := make([]kafka.Message, 0, len(evs))
+			for i := range evs {
+				payload, mErr := json.Marshal(&evs[i])
+				if mErr != nil {
+					continue
+				}
+				msgs = append(msgs, kafka.Message{
+					Key:   []byte(strconv.FormatUint(evs[i].TenantID, 10)),
+					Value: payload,
+					Time:  evs[i].CreatedAt,
+				})
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), k.writeTimeout)
+			defer cancel()
+			return k.writer.WriteMessages(ctx, msgs...)
+		})
+		if drained > 0 {
+			k.log.Info("kafka pipeline drained disk WAL on shutdown", slog.Int("events", drained))
+		}
+		if err != nil {
+			drainErr = err
+			k.log.Warn("kafka pipeline WAL preserved on disk for next startup (broker unreachable during shutdown)", slog.Any("err", err))
+		}
+	}
+
+	writerErr := k.writer.Close()
+
+	doneCh := make(chan struct{})
+	go func() {
+		k.consumerWg.Wait()
+		close(doneCh)
+	}()
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		k.log.Warn("timed out waiting for kafka billing consumer shutdown")
+	}
+
+	if writerErr != nil {
+		return writerErr
+	}
+	return drainErr
 }
 
 func (k *KafkaPipeline) runProducer() {
@@ -429,7 +529,9 @@ func (k *KafkaPipeline) StartConsumer(ctx context.Context) {
 		CommitInterval: 0,
 	})
 
+	k.consumerWg.Add(1)
 	go func() {
+		defer k.consumerWg.Done()
 		defer func() { _ = reader.Close() }()
 
 		var pendingMsgs []kafka.Message
@@ -449,6 +551,10 @@ func (k *KafkaPipeline) StartConsumer(ctx context.Context) {
 			}
 			if err := reader.CommitMessages(context.Background(), pendingMsgs...); err != nil {
 				k.log.Warn("kafka commit offsets failed", slog.Any("err", err))
+			}
+			persisted := k.persistedCnt.Add(int64(len(pendingEvents)))
+			if persisted >= k.publishedCnt.Load() {
+				k.oldestLagNano.Store(0)
 			}
 			pendingMsgs = pendingMsgs[:0]
 			pendingEvents = pendingEvents[:0]

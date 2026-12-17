@@ -27,6 +27,7 @@ const (
 type breakerSyncPayload struct {
 	NodeID      string `json:"node_id"`
 	ChannelID   uint64 `json:"channel_id"`
+	Model       string `json:"model,omitempty"`
 	State       string `json:"state"`
 	Reason      string `json:"reason,omitempty"`
 	UntilUnixMs int64  `json:"until_unix_ms,omitempty"`
@@ -35,24 +36,25 @@ type breakerSyncPayload struct {
 
 // ChannelRuntimeStat exposes live per-channel EWMA latency, concurrency, and breaker state.
 type ChannelRuntimeStat struct {
-	ChannelID           uint64  `json:"channel_id"`
-	Name                string  `json:"name"`
-	Vendor              string  `json:"vendor"`
-	Region              string  `json:"region,omitempty"`
-	ProviderType        string  `json:"provider_type"`
-	Priority            int     `json:"priority"`
-	Weight              int     `json:"weight"`
-	Status              int8    `json:"status"`
-	Inflight            int64   `json:"inflight"`
-	EWMATTFTMs          float64 `json:"ewma_ttft_ms"`
-	EWMATPOTMs          float64 `json:"ewma_tpot_ms"`
-	CostScore           float64 `json:"cost_score"`
-	BreakerState        string  `json:"breaker_state"`
-	CooldownRemainingMs int64   `json:"cooldown_remaining_ms"`
-	WindowRequests      int     `json:"window_requests"`
-	WindowFailures      int     `json:"window_failures"`
-	TripReason          string  `json:"trip_reason,omitempty"`
-	ClusterSynced       bool    `json:"cluster_synced"`
+	ChannelID           uint64             `json:"channel_id"`
+	Name                string             `json:"name"`
+	Vendor              string             `json:"vendor"`
+	Region              string             `json:"region,omitempty"`
+	ProviderType        string             `json:"provider_type"`
+	Priority            int                `json:"priority"`
+	Weight              int                `json:"weight"`
+	Status              int8               `json:"status"`
+	Inflight            int64              `json:"inflight"`
+	EWMATTFTMs          float64            `json:"ewma_ttft_ms"`
+	EWMATPOTMs          float64            `json:"ewma_tpot_ms"`
+	CostScore           float64            `json:"cost_score"`
+	BreakerState        string             `json:"breaker_state"`
+	CooldownRemainingMs int64              `json:"cooldown_remaining_ms"`
+	WindowRequests      int                `json:"window_requests"`
+	WindowFailures      int                `json:"window_failures"`
+	TripReason          string             `json:"trip_reason,omitempty"`
+	ClusterSynced       bool               `json:"cluster_synced"`
+	ModelBreakers       []ModelBreakerStat `json:"model_breakers,omitempty"`
 }
 
 // Router implements domain.LoadBalancer over cached ability routing snapshots.
@@ -154,7 +156,7 @@ func (r *Router) EnableClusterSync(ctx context.Context, rdb *redis.Client, log *
 		if err := json.Unmarshal([]byte(raw), &p); err != nil || p.ChannelID == 0 {
 			continue
 		}
-		r.getOrCreateState(p.ChannelID).applyRemoteSync(r.cfg.NowFn(), p.State, p.Reason, p.UntilUnixMs)
+		r.getOrCreateState(p.ChannelID).applyRemoteSync(r.cfg.NowFn(), p.Model, p.State, p.Reason, p.UntilUnixMs)
 	}
 	if err := iter.Err(); err != nil {
 		log.Warn("scan cluster breaker keys failed during hydration", slog.Any("err", err))
@@ -194,7 +196,15 @@ func (r *Router) handleBreakerSyncMsg(payload string) {
 	if ev.NodeID == r.nodeID || ev.ChannelID == 0 {
 		return
 	}
-	r.getOrCreateState(ev.ChannelID).applyRemoteSync(r.cfg.NowFn(), ev.State, ev.Reason, ev.UntilUnixMs)
+	r.getOrCreateState(ev.ChannelID).applyRemoteSync(r.cfg.NowFn(), ev.Model, ev.State, ev.Reason, ev.UntilUnixMs)
+}
+
+func breakerRedisKey(channelID uint64, model string) string {
+	nm := normalizeBreakerModel(model)
+	if nm == "" {
+		return fmt.Sprintf("%s%d", breakerKeyPrefix, channelID)
+	}
+	return fmt.Sprintf("%s%d:m:%s", breakerKeyPrefix, channelID, nm)
 }
 
 func (r *Router) syncStateToCluster(channelID uint64, tr breakerTransition) {
@@ -205,19 +215,31 @@ func (r *Router) syncStateToCluster(channelID uint64, tr breakerTransition) {
 	defer cancel()
 
 	nowMs := r.cfg.NowFn().UnixMilli()
+	scopeModel := normalizeBreakerModel(tr.ScopeModel)
 	payload := breakerSyncPayload{
 		NodeID:      r.nodeID,
 		ChannelID:   channelID,
+		Model:       scopeModel,
 		State:       tr.State,
 		Reason:      tr.Reason,
 		UntilUnixMs: tr.UntilUnixMs,
 		UpdatedAtMs: nowMs,
 	}
-	key := fmt.Sprintf("%s%d", breakerKeyPrefix, channelID)
+	key := breakerRedisKey(channelID, scopeModel)
 	switch tr.State {
 	case "closed":
-		if err := r.rdb.Del(ctx, key).Err(); err != nil && r.log != nil {
-			r.log.Warn("delete cluster breaker key failed", slog.Uint64("channel_id", channelID), slog.Any("err", err))
+		if scopeModel == "" {
+			// Full channel reset: clear channel key and any per-model breaker keys under this channel.
+			keysToDel := []string{key}
+			iter := r.rdb.Scan(ctx, 0, fmt.Sprintf("%s%d:m:*", breakerKeyPrefix, channelID), 100).Iterator()
+			for iter.Next(ctx) {
+				keysToDel = append(keysToDel, iter.Val())
+			}
+			if err := r.rdb.Del(ctx, keysToDel...).Err(); err != nil && r.log != nil {
+				r.log.Warn("delete cluster breaker keys failed", slog.Uint64("channel_id", channelID), slog.Any("err", err))
+			}
+		} else if err := r.rdb.Del(ctx, key).Err(); err != nil && r.log != nil {
+			r.log.Warn("delete cluster model breaker key failed", slog.Uint64("channel_id", channelID), slog.String("model", scopeModel), slog.Any("err", err))
 		}
 	case "open", "cooling_429":
 		ttlMs := tr.UntilUnixMs - nowMs
@@ -226,7 +248,7 @@ func (r *Router) syncStateToCluster(channelID uint64, tr breakerTransition) {
 		}
 		if b, err := json.Marshal(payload); err == nil {
 			if err := r.rdb.Set(ctx, key, b, time.Duration(ttlMs)*time.Millisecond).Err(); err != nil && r.log != nil {
-				r.log.Warn("set cluster breaker key failed", slog.Uint64("channel_id", channelID), slog.Any("err", err))
+				r.log.Warn("set cluster breaker key failed", slog.Uint64("channel_id", channelID), slog.String("model", scopeModel), slog.Any("err", err))
 			}
 		}
 	case "hard_tripped":
@@ -238,7 +260,7 @@ func (r *Router) syncStateToCluster(channelID uint64, tr breakerTransition) {
 	}
 	if b, err := json.Marshal(payload); err == nil {
 		if err := r.rdb.Publish(ctx, breakerSyncChannel, string(b)).Err(); err != nil && r.log != nil {
-			r.log.Warn("publish cluster breaker state failed", slog.Uint64("channel_id", channelID), slog.Any("err", err))
+			r.log.Warn("publish cluster breaker state failed", slog.Uint64("channel_id", channelID), slog.String("model", scopeModel), slog.Any("err", err))
 		}
 	}
 }
@@ -250,6 +272,19 @@ func (r *Router) ReportSuccess(channelID uint64, ttftMs, tpotMs float64) {
 
 func (r *Router) ReportFailure(channelID uint64, statusCode int, retryAfterSec int, slowTTFT bool) {
 	tr := r.getOrCreateState(channelID).reportFailure(r.cfg.NowFn(), statusCode, retryAfterSec, slowTTFT)
+	r.syncStateToCluster(channelID, tr)
+}
+
+// ReportModelSuccess records success in the (channelID, model) fault domain while keeping channel EWMA fresh.
+func (r *Router) ReportModelSuccess(channelID uint64, model string, ttftMs, tpotMs float64) {
+	tr := r.getOrCreateState(channelID).reportModelSuccess(r.cfg.NowFn(), model, ttftMs, tpotMs)
+	r.syncStateToCluster(channelID, tr)
+}
+
+// ReportModelFailure isolates L2 (429) and L3 (5xx/slow TTFT) faults to (channelID, model),
+// while L1 (401/402) account/credential faults still hard-trip the entire channel.
+func (r *Router) ReportModelFailure(channelID uint64, model string, statusCode int, retryAfterSec int, slowTTFT bool) {
+	tr := r.getOrCreateState(channelID).reportModelFailure(r.cfg.NowFn(), model, statusCode, retryAfterSec, slowTTFT)
 	r.syncStateToCluster(channelID, tr)
 }
 
@@ -287,7 +322,7 @@ func (r *Router) SelectChannel(ctx context.Context, tierGroup, model string, exc
 				continue
 			}
 			st := r.getOrCreateState(ch.ID)
-			if !st.canAdmit(now) {
+			if !st.canAdmitModel(now, model) {
 				continue
 			}
 			if !foundTier {
@@ -309,8 +344,8 @@ func (r *Router) SelectChannel(ctx context.Context, tierGroup, model string, exc
 		case 1:
 			picked = tierPool[0]
 		case 2:
-			c0 := r.getOrCreateState(tierPool[0].ID).cost(tierPool[0].Weight)
-			c1 := r.getOrCreateState(tierPool[1].ID).cost(tierPool[1].Weight)
+			c0 := r.getOrCreateState(tierPool[0].ID).costForModel(tierPool[0].Weight, model)
+			c1 := r.getOrCreateState(tierPool[1].ID).costForModel(tierPool[1].Weight, model)
 			if c0 <= c1 {
 				picked = tierPool[0]
 			} else {
@@ -322,8 +357,8 @@ func (r *Router) SelectChannel(ctx context.Context, tierGroup, model string, exc
 			if j >= i {
 				j++
 			}
-			ci := r.getOrCreateState(tierPool[i].ID).cost(tierPool[i].Weight)
-			cj := r.getOrCreateState(tierPool[j].ID).cost(tierPool[j].Weight)
+			ci := r.getOrCreateState(tierPool[i].ID).costForModel(tierPool[i].Weight, model)
+			cj := r.getOrCreateState(tierPool[j].ID).costForModel(tierPool[j].Weight, model)
 			if ci <= cj {
 				picked = tierPool[i]
 			} else {
@@ -331,7 +366,7 @@ func (r *Router) SelectChannel(ctx context.Context, tierGroup, model string, exc
 			}
 		}
 
-		if r.getOrCreateState(picked.ID).commitSelection(now) {
+		if r.getOrCreateState(picked.ID).commitSelectionModel(now, model) {
 			return picked, nil
 		}
 	}
@@ -364,7 +399,59 @@ func (r *Router) RuntimeStats(ctx context.Context) ([]ChannelRuntimeStat, error)
 		} else if bState == "open" && st.openUntil.After(now) {
 			cooldownRemMs = st.openUntil.Sub(now).Milliseconds()
 		}
+		var modelBreakers []ModelBreakerStat
+		for mName, ms := range st.models {
+			ms.advanceTimersLocked(now)
+			mReq, mFail := ms.windowCountsLocked(now)
+			totalReq += mReq
+			totalFail += mFail
+			if ms.breakerState != "closed" {
+				var mRem int64
+				if ms.breakerState == "cooling_429" && ms.cooldownUntil.After(now) {
+					mRem = ms.cooldownUntil.Sub(now).Milliseconds()
+				} else if ms.breakerState == "open" && ms.openUntil.After(now) {
+					mRem = ms.openUntil.Sub(now).Milliseconds()
+				}
+				modelBreakers = append(modelBreakers, ModelBreakerStat{
+					Model:               mName,
+					BreakerState:        ms.breakerState,
+					CooldownRemainingMs: mRem,
+					EWMATTFTMs:          ms.ewmaTTFT,
+					EWMATPOTMs:          ms.ewmaTPOT,
+					WindowRequests:      mReq,
+					WindowFailures:      mFail,
+					TripReason:          ms.tripReason,
+				})
+			}
+		}
 		st.mu.Unlock()
+		sort.Slice(modelBreakers, func(i, j int) bool { return modelBreakers[i].Model < modelBreakers[j].Model })
+
+		// If the channel itself is closed but EVERY configured model on this channel is degraded,
+		// roll up the most severe model-breaker state so channel-level dashboards/alerts reflect full unavailability.
+		if bState == "closed" && len(modelBreakers) > 0 && (len(ch.Models) == 0 || len(modelBreakers) >= len(ch.Models)) {
+			severity := func(st string) int {
+				switch st {
+				case "open":
+					return 3
+				case "cooling_429":
+					return 2
+				case "half_open":
+					return 1
+				default:
+					return 0
+				}
+			}
+			worst := modelBreakers[0]
+			for _, mb := range modelBreakers[1:] {
+				if severity(mb.BreakerState) > severity(worst.BreakerState) {
+					worst = mb
+				}
+			}
+			bState = worst.BreakerState
+			cooldownRemMs = worst.CooldownRemainingMs
+			reason = worst.TripReason
+		}
 
 		if ch.Status == domain.ChannelStatusHardTripped {
 			bState = "hard_tripped"
@@ -401,6 +488,7 @@ func (r *Router) RuntimeStats(ctx context.Context) ([]ChannelRuntimeStat, error)
 			WindowFailures:      totalFail,
 			TripReason:          reason,
 			ClusterSynced:       r.rdb != nil,
+			ModelBreakers:       modelBreakers,
 		})
 	}
 

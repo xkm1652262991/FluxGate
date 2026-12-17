@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/xukunming/fluxgate/internal/config"
 	"github.com/xukunming/fluxgate/internal/pkg/logger"
@@ -72,8 +71,8 @@ func main() {
 	}()
 
 	<-ctx.Done()
-	log.Info("shutting down fluxgate gateway...")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	log.Info("shutting down fluxgate gateway...", slog.Duration("grace_period", cfg.Server.ShutdownTimeout()))
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout())
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Warn("fluxgate graceful shutdown error", slog.Any("err", err))

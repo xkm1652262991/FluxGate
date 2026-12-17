@@ -129,6 +129,10 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 			return nil, err
 		}
 		app.DB = db
+		if err := mysql.RunMigrations(ctx, db, log); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("run mysql migrations: %w", err)
+		}
 
 		rdb := redis.NewClient(&redis.Options{
 			Addr:     cfg.Redis.Addr,
@@ -197,6 +201,12 @@ func NewApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, er
 	app.RateLimiter = ratelimit.NewLimiter(app.Redis)
 	app.QuotaMgr = quota.NewManager(app.Redis, app.TenantRepo, app.APIKeyRepo, log)
 	app.Reconciler = quota.NewReconciler(app.Redis, app.QuotaMgr, app.LedgerRepo, app.Sink, log)
+	if lr, ok := app.Sink.(billing.LagReporter); ok {
+		app.QuotaMgr.SetLagProvider(lr.BillingLag)
+		app.Reconciler.SetDriftHealing(app.TenantRepo, lr.BillingLag)
+	} else {
+		app.Reconciler.SetDriftHealing(app.TenantRepo, nil)
+	}
 	app.Reconciler.Start(ctx, 15*time.Second)
 
 	app.Balancer = balancer.NewRouter(app.Cache)

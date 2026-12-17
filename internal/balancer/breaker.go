@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,6 +44,7 @@ func DefaultRouterConfig() RouterConfig {
 
 type breakerTransition struct {
 	Changed     bool
+	ScopeModel  string // empty = channel-wide (e.g. L1 hard_tripped); non-empty = per-(channel,model) fault domain
 	State       string // closed | cooling_429 | open | hard_tripped
 	Reason      string
 	UntilUnixMs int64
@@ -52,6 +54,22 @@ type windowBucket struct {
 	bucketIdx int64
 	total     int
 	bad       int
+}
+
+// ModelBreakerStat exposes degraded per-model circuit-breaker state inside a channel.
+type ModelBreakerStat struct {
+	Model               string  `json:"model"`
+	BreakerState        string  `json:"breaker_state"`
+	CooldownRemainingMs int64   `json:"cooldown_remaining_ms,omitempty"`
+	EWMATTFTMs          float64 `json:"ewma_ttft_ms"`
+	EWMATPOTMs          float64 `json:"ewma_tpot_ms"`
+	WindowRequests      int     `json:"window_requests"`
+	WindowFailures      int     `json:"window_failures"`
+	TripReason          string  `json:"trip_reason,omitempty"`
+}
+
+func normalizeBreakerModel(model string) string {
+	return strings.ToLower(strings.TrimSpace(model))
 }
 
 type channelState struct {
@@ -71,9 +89,16 @@ type channelState struct {
 	halfOpenSucceeded int
 
 	buckets []windowBucket
+	models  map[string]*channelState // per-model L2/L3 fault domains (nil on leaf model states)
 }
 
 func newChannelState(cfg RouterConfig) *channelState {
+	st := newLeafBreakerState(cfg)
+	st.models = make(map[string]*channelState)
+	return st
+}
+
+func newLeafBreakerState(cfg RouterConfig) *channelState {
 	nb := cfg.WindowBuckets
 	if nb <= 0 {
 		nb = 10
@@ -85,6 +110,112 @@ func newChannelState(cfg RouterConfig) *channelState {
 		breakerState: "closed",
 		buckets:      make([]windowBucket, nb),
 	}
+}
+
+func (s *channelState) getOrCreateModelLocked(model string) *channelState {
+	if s.models == nil {
+		s.models = make(map[string]*channelState)
+	}
+	m, ok := s.models[model]
+	if !ok {
+		m = newLeafBreakerState(s.cfg)
+		s.models[model] = m
+	}
+	return m
+}
+
+func (s *channelState) costForModel(weight int, model string) float64 {
+	if weight <= 0 {
+		weight = 100
+	}
+	nm := normalizeBreakerModel(model)
+	s.mu.Lock()
+	ttft := s.ewmaTTFT
+	tpot := s.ewmaTPOT
+	if nm != "" && s.models != nil {
+		if ms, ok := s.models[nm]; ok {
+			ttft = ms.ewmaTTFT
+			tpot = ms.ewmaTPOT
+		}
+	}
+	s.mu.Unlock()
+
+	inf := s.inflight.Load()
+	return (ttft + 20.0*tpot) * float64(1+inf) / float64(weight)
+}
+
+func (s *channelState) canAdmitModel(now time.Time, model string) bool {
+	nm := normalizeBreakerModel(model)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.advanceTimersLocked(now)
+	switch s.breakerState {
+	case "closed":
+	case "half_open":
+		if s.halfOpenAdmitted >= s.cfg.HalfOpenMaxProbes {
+			return false
+		}
+	default:
+		return false
+	}
+
+	if nm != "" && s.models != nil {
+		if ms, ok := s.models[nm]; ok {
+			ms.advanceTimersLocked(now)
+			switch ms.breakerState {
+			case "closed":
+				return true
+			case "half_open":
+				return ms.halfOpenAdmitted < ms.cfg.HalfOpenMaxProbes
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *channelState) commitSelectionModel(now time.Time, model string) bool {
+	nm := normalizeBreakerModel(model)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.advanceTimersLocked(now)
+	switch s.breakerState {
+	case "closed":
+	case "half_open":
+		if s.halfOpenAdmitted >= s.cfg.HalfOpenMaxProbes {
+			return false
+		}
+	default:
+		return false
+	}
+
+	var ms *channelState
+	if nm != "" && s.models != nil {
+		if found, ok := s.models[nm]; ok {
+			found.advanceTimersLocked(now)
+			switch found.breakerState {
+			case "closed":
+			case "half_open":
+				if found.halfOpenAdmitted >= found.cfg.HalfOpenMaxProbes {
+					return false
+				}
+			default:
+				return false
+			}
+			ms = found
+		}
+	}
+
+	if s.breakerState == "half_open" {
+		s.halfOpenAdmitted++
+	}
+	if ms != nil && ms.breakerState == "half_open" {
+		ms.halfOpenAdmitted++
+	}
+	return true
 }
 
 func (s *channelState) cost(weight int) float64 {
@@ -154,7 +285,29 @@ func (s *channelState) advanceTimersLocked(now time.Time) {
 func (s *channelState) reportSuccess(now time.Time, ttftMs, tpotMs float64) breakerTransition {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.reportSuccessLocked(now, ttftMs, tpotMs)
+}
 
+func (s *channelState) reportModelSuccess(now time.Time, model string, ttftMs, tpotMs float64) breakerTransition {
+	nm := normalizeBreakerModel(model)
+	if nm == "" {
+		return s.reportSuccess(now, ttftMs, tpotMs)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Keep channel-level EWMA updated for aggregate observability without tripping channel-wide L3.
+	s.updateEWMALocked(ttftMs, tpotMs)
+	if s.breakerState == "hard_tripped" {
+		return breakerTransition{}
+	}
+	ms := s.getOrCreateModelLocked(nm)
+	tr := ms.reportSuccessLocked(now, ttftMs, tpotMs)
+	tr.ScopeModel = nm
+	return tr
+}
+
+func (s *channelState) updateEWMALocked(ttftMs, tpotMs float64) {
 	if ttftMs > 0 {
 		alpha := s.cfg.AlphaDown
 		if ttftMs > s.ewmaTTFT {
@@ -169,6 +322,10 @@ func (s *channelState) reportSuccess(now time.Time, ttftMs, tpotMs float64) brea
 		}
 		s.ewmaTPOT = alpha*tpotMs + (1.0-alpha)*s.ewmaTPOT
 	}
+}
+
+func (s *channelState) reportSuccessLocked(now time.Time, ttftMs, tpotMs float64) breakerTransition {
+	s.updateEWMALocked(ttftMs, tpotMs)
 
 	isSlow := s.cfg.SlowTTFTMs > 0 && ttftMs > s.cfg.SlowTTFTMs
 
@@ -219,6 +376,27 @@ func (s *channelState) reportSuccess(now time.Time, ttftMs, tpotMs float64) brea
 func (s *channelState) reportFailure(now time.Time, statusCode, retryAfterSec int, slowTTFT bool) breakerTransition {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.reportFailureLocked(now, statusCode, retryAfterSec, slowTTFT)
+}
+
+func (s *channelState) reportModelFailure(now time.Time, model string, statusCode, retryAfterSec int, slowTTFT bool) breakerTransition {
+	nm := normalizeBreakerModel(model)
+	// L1 (401/402) is an account/credential fault -> trips the entire channel immediately.
+	if statusCode == 401 || statusCode == 402 || nm == "" {
+		return s.reportFailure(now, statusCode, retryAfterSec, slowTTFT)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.breakerState == "hard_tripped" {
+		return breakerTransition{}
+	}
+	ms := s.getOrCreateModelLocked(nm)
+	tr := ms.reportFailureLocked(now, statusCode, retryAfterSec, slowTTFT)
+	tr.ScopeModel = nm
+	return tr
+}
+
+func (s *channelState) reportFailureLocked(now time.Time, statusCode, retryAfterSec int, slowTTFT bool) breakerTransition {
 
 	// L1: Immediate hard trip on invalid/exhausted credentials.
 	if statusCode == 401 || statusCode == 402 {
@@ -289,24 +467,35 @@ func (s *channelState) reportFailure(now time.Time, statusCode, retryAfterSec in
 	return breakerTransition{}
 }
 
-func (s *channelState) applyRemoteSync(now time.Time, state, reason string, untilUnixMs int64) {
+func (s *channelState) applyRemoteSync(now time.Time, model, state, reason string, untilUnixMs int64) {
+	nm := normalizeBreakerModel(model)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if nm != "" {
+		if s.breakerState == "hard_tripped" && state != "closed" {
+			return
+		}
+		ms := s.getOrCreateModelLocked(nm)
+		ms.applyRemoteSyncLocked(now, state, reason, untilUnixMs)
+		return
+	}
+	s.applyRemoteSyncLocked(now, state, reason, untilUnixMs)
+	if state == "closed" && s.models != nil {
+		for _, ms := range s.models {
+			ms.resetLocked()
+		}
+	}
+}
+
+func (s *channelState) applyRemoteSyncLocked(now time.Time, state, reason string, untilUnixMs int64) {
 	if s.breakerState == "hard_tripped" && state != "closed" {
 		return
 	}
 	nowMs := now.UnixMilli()
 	switch state {
 	case "closed":
-		s.breakerState = "closed"
-		s.tripReason = ""
-		s.cooldownUntil = time.Time{}
-		s.consecutive429 = 0
-		s.openUntil = time.Time{}
-		s.halfOpenAdmitted = 0
-		s.halfOpenSucceeded = 0
-		s.resetBucketsLocked()
+		s.resetLocked()
 	case "open":
 		if untilUnixMs <= nowMs {
 			return
@@ -345,6 +534,15 @@ func (s *channelState) reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.resetLocked()
+	if s.models != nil {
+		for _, ms := range s.models {
+			ms.resetLocked()
+		}
+	}
+}
+
+func (s *channelState) resetLocked() {
 	s.breakerState = "closed"
 	s.tripReason = ""
 	s.cooldownUntil = time.Time{}

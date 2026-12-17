@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -18,9 +19,15 @@ import (
 )
 
 const (
-	defaultLeaseMs   int64 = 300_000
-	activeTenantsKey       = "fg:q:active_tenants"
+	defaultLeaseMs           int64 = 300_000
+	activeTenantsKey               = "fg:q:active_tenants"
+	sentinelKey                    = "fg:q:sentinel"
+	recoveryBaselineExposure int64 = 500_000 // $1.00 baseline safety threshold during Redis recovery
+	degradedOutputCap              = 1024    // capped output tokens for high-risk low-balance tenants during lag window
 )
+
+// LagProvider reports currently unpersisted billing backlog (e.g. Kafka queue / consumer lag).
+type LagProvider func(ctx context.Context) (pendingEvents int64, lagDuration time.Duration)
 
 var (
 	initHashIfMissingScript = redis.NewScript(`
@@ -82,8 +89,11 @@ return 0
 if redis.call('EXISTS', KEYS[1]) == 1 then
     local old_period = redis.call('HGET', KEYS[1], 'p_period') or 'none'
     local old_win = redis.call('HGET', KEYS[1], 'p_win') or ''
+    local cur_frozen = tonumber(redis.call('HGET', KEYS[1], 'frozen') or '0') or 0
+    local net_avail = tonumber(ARGV[1]) - cur_frozen
+    if net_avail < 0 then net_avail = 0 end
     redis.call('HSET', KEYS[1],
-        'avail', tostring(ARGV[1]),
+        'avail', tostring(net_avail),
         'unlimited', tostring(ARGV[2]),
         'p_period', tostring(ARGV[3]),
         'p_limit', tostring(ARGV[4])
@@ -97,6 +107,22 @@ if redis.call('EXISTS', KEYS[1]) == 1 then
 end
 return 0
 `)
+
+	healTenantAvailScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    local cur_avail = tonumber(redis.call('HGET', KEYS[1], 'avail') or '0') or 0
+    local cur_frozen = tonumber(redis.call('HGET', KEYS[1], 'frozen') or '0') or 0
+    local expected_total = tonumber(ARGV[1]) or 0
+    local drift = expected_total - (cur_avail + cur_frozen)
+    if drift ~= 0 then
+        local new_avail = cur_avail + drift
+        if new_avail < 0 then new_avail = 0 end
+        redis.call('HSET', KEYS[1], 'avail', tostring(new_avail))
+        return drift
+    end
+end
+return 0
+`)
 )
 
 // Manager implements domain.QuotaManager using Reserve/Settle/Release Redis Lua scripts.
@@ -107,12 +133,17 @@ type Manager struct {
 	log        *slog.Logger
 
 	reserveScript *redis.Script
+	extendScript  *redis.Script
 	settleScript  *redis.Script
 	releaseScript *redis.Script
 
-	sf      singleflight.Group
-	leaseMs int64
-	nowFn   func() time.Time
+	sf          singleflight.Group
+	leaseMs     int64
+	nowFn       func() time.Time
+	lagProvider LagProvider
+
+	recoveryMu     sync.Mutex
+	recoveryActive bool
 }
 
 // NewManager constructs a two-phase QuotaManager.
@@ -124,6 +155,10 @@ func NewManager(rdb *redis.Client, tenantRepo domain.TenantRepo, apiKeyRepo doma
 	if err != nil {
 		panic(fmt.Sprintf("read embedded quota_reserve.lua: %v", err))
 	}
+	extRaw, err := lua.Scripts.ReadFile("quota_extend.lua")
+	if err != nil {
+		panic(fmt.Sprintf("read embedded quota_extend.lua: %v", err))
+	}
 	setRaw, err := lua.Scripts.ReadFile("quota_settle.lua")
 	if err != nil {
 		panic(fmt.Sprintf("read embedded quota_settle.lua: %v", err))
@@ -132,17 +167,34 @@ func NewManager(rdb *redis.Client, tenantRepo domain.TenantRepo, apiKeyRepo doma
 	if err != nil {
 		panic(fmt.Sprintf("read embedded quota_release.lua: %v", err))
 	}
-	return &Manager{
+	m := &Manager{
 		rdb:           rdb,
 		tenantRepo:    tenantRepo,
 		apiKeyRepo:    apiKeyRepo,
 		log:           log,
 		reserveScript: redis.NewScript(string(resRaw)),
+		extendScript:  redis.NewScript(string(extRaw)),
 		settleScript:  redis.NewScript(string(setRaw)),
 		releaseScript: redis.NewScript(string(relRaw)),
 		leaseMs:       defaultLeaseMs,
 		nowFn:         time.Now,
 	}
+	if rdb != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = rdb.SetNX(ctx, sentinelKey, "1", 0).Err()
+		cancel()
+	}
+	return m
+}
+
+// SetLagProvider injects a billing-pipeline backlog inspector used during Redis recovery windows.
+func (m *Manager) SetLagProvider(fn LagProvider) {
+	m.lagProvider = fn
+}
+
+// LeaseDuration returns the configured reservation lease duration.
+func (m *Manager) LeaseDuration() time.Duration {
+	return time.Duration(m.leaseMs) * time.Millisecond
 }
 
 // SetLeaseMs overrides the default reservation lease duration (used in tests and benchmarks).
@@ -243,6 +295,119 @@ func (m *Manager) Reserve(ctx context.Context, reqID string, tenantID, keyID uin
 		}
 	}
 	return nil, fmt.Errorf("quota reserve exceeded hydration retries for tenant=%d", tenantID)
+}
+
+// ExtendReserve atomically freezes an additional deltaQuota and renews the inflight lease TTL
+// for an active RESERVED streaming request. Pass deltaQuota=0 for lease-only renewal.
+func (m *Manager) ExtendReserve(ctx context.Context, reqID string, tenantID, keyID uint64, deltaQuota int64) (int64, error) {
+	if m.rdb == nil {
+		return deltaQuota, nil
+	}
+	if deltaQuota < 0 {
+		deltaQuota = 0
+	}
+	keys := []string{
+		acctKey(tenantID),
+		apiKeyQuotaKey(tenantID, keyID),
+		resvKey(tenantID, reqID),
+		inflightZSetKey(tenantID),
+	}
+	nowMs := m.nowFn().UnixMilli()
+	raw, err := m.extendScript.Run(ctx, m.rdb, keys, reqID, deltaQuota, nowMs, m.leaseMs).Result()
+	if err != nil {
+		return 0, fmt.Errorf("quota extend lua: %w", err)
+	}
+	arr, ok := raw.([]any)
+	if !ok || len(arr) < 3 {
+		return 0, fmt.Errorf("unexpected quota extend return: %#v", raw)
+	}
+	code := toInt64(arr[0])
+	status, _ := arr[1].(string)
+	val := toInt64(arr[2])
+	if code != 1 {
+		return val, domain.ErrInsufficientQuota(fmt.Sprintf("%s (available=%d, delta=%d)", status, val, deltaQuota))
+	}
+	return val, nil
+}
+
+// EvaluateRecoveryDegradation detects when Redis restarted empty while billing events are still lagging
+// in Kafka/WAL, and applies graded degradation ONLY to low-balance edge tenants (wealthy tenants run full speed).
+func (m *Manager) EvaluateRecoveryDegradation(ctx context.Context, tenant *domain.Tenant, key *domain.APIKey) (degraded bool, maxOutputCap int) {
+	if m.rdb == nil || tenant == nil {
+		return false, 0
+	}
+	// Check whether Redis sentinel survived; a missing sentinel signals an empty Redis restart.
+	exists, err := m.rdb.Exists(ctx, sentinelKey).Result()
+	if err == nil && exists == 0 {
+		m.recoveryMu.Lock()
+		m.recoveryActive = true
+		m.recoveryMu.Unlock()
+		_ = m.rdb.Set(ctx, sentinelKey, "1", 0).Err()
+		m.log.Warn("redis quota sentinel missing (detected empty restart); enabling graded recovery protection")
+	}
+
+	m.recoveryMu.Lock()
+	inRecovery := m.recoveryActive
+	m.recoveryMu.Unlock()
+	if !inRecovery {
+		return false, 0
+	}
+
+	var lagEvents int64
+	var lagDur time.Duration
+	if m.lagProvider != nil {
+		lagEvents, lagDur = m.lagProvider(ctx)
+		if lagEvents <= 0 && lagDur <= 0 {
+			m.recoveryMu.Lock()
+			m.recoveryActive = false
+			m.recoveryMu.Unlock()
+			return false, 0
+		}
+	} else {
+		// Without an explicit lag provider, clear recovery after sentinel is restored.
+		m.recoveryMu.Lock()
+		m.recoveryActive = false
+		m.recoveryMu.Unlock()
+		return false, 0
+	}
+
+	// Worst-case unpersisted spend exposure: max($1 baseline, tenant TPM burn rate * lagSec * 2).
+	lagSec := lagDur.Seconds()
+	if lagSec < 1 && lagEvents > 0 {
+		lagSec = 1
+	}
+	tpm := tenant.TPMLimit
+	if tpm <= 0 {
+		tpm = 500_000
+	}
+	// Conservative blended rate ~1,500 micro_quota per 1K tokens => 1.5 mq/token.
+	rateBasedExposure := int64(float64(tpm)/60.0*1.5*lagSec*2.0) + lagEvents*2000
+	exposure := max(recoveryBaselineExposure, rateBasedExposure)
+
+	avail := max(int64(0), tenant.AvailableQuota())
+	if key != nil && !key.IsUnlimited() {
+		avail = min(avail, max(int64(0), key.QuotaLimit-key.UsedQuota))
+	}
+	if avail <= exposure {
+		return true, degradedOutputCap
+	}
+	return false, 0
+}
+
+// HealTenantBalanceDrift reconciles Redis (avail + frozen) against MySQL total_quota - used_quota.
+// Returns the signed drift corrected (0 if already consistent or not hydrated).
+func (m *Manager) HealTenantBalanceDrift(ctx context.Context, tenantID uint64, expectedAvail int64) (int64, error) {
+	if m.rdb == nil {
+		return 0, nil
+	}
+	if expectedAvail < 0 {
+		expectedAvail = 0
+	}
+	raw, err := healTenantAvailScript.Run(ctx, m.rdb, []string{acctKey(tenantID)}, expectedAvail).Result()
+	if err != nil {
+		return 0, err
+	}
+	return toInt64(raw), nil
 }
 
 // Settle reconciles a reservation with actualQuota, returning any surplus back to avail.

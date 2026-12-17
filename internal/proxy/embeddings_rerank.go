@@ -163,7 +163,7 @@ func (h *RelayHandler) relayJSONEndpoint(
 				h.cleanupPreResponseAbort(reqID, tenant.ID, key.ID, ch, endpointSuffix, actualModel, model, false, reservedQuota, retryCount, reqStart, "client_canceled", reqSummary, attempts)
 				return
 			}
-			h.balancer.ReportFailure(ch.ID, http.StatusBadGateway, 0, false)
+			h.balancer.ReportModelFailure(ch.ID, model, http.StatusBadGateway, 0, false)
 			attempts = append(attempts, domain.AttemptTrace{
 				Attempt: attempt + 1, ChannelID: ch.ID, Provider: ch.ProviderType, Model: actualModel, StatusCode: http.StatusBadGateway, LatencyMs: int(time.Since(attemptStart).Milliseconds()), Error: domain.SanitizeTraceText(doErr.Error(), 240),
 			})
@@ -191,7 +191,7 @@ func (h *RelayHandler) relayJSONEndpoint(
 			}
 
 			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-			h.balancer.ReportFailure(ch.ID, resp.StatusCode, retryAfter, false)
+			h.balancer.ReportModelFailure(ch.ID, model, resp.StatusCode, retryAfter, false)
 			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired {
 				reason := fmt.Sprintf("upstream returned %d", resp.StatusCode)
 				_ = h.channelRepo.MarkHardTripped(context.Background(), ch.ID, reason)
@@ -206,7 +206,7 @@ func (h *RelayHandler) relayJSONEndpoint(
 		_ = resp.Body.Close()
 		h.balancer.ReleaseInflight(ch.ID)
 		if readErr != nil {
-			h.balancer.ReportFailure(ch.ID, http.StatusBadGateway, 0, false)
+			h.balancer.ReportModelFailure(ch.ID, model, http.StatusBadGateway, 0, false)
 			attempts = append(attempts, domain.AttemptTrace{
 				Attempt: attempt + 1, ChannelID: ch.ID, Provider: ch.ProviderType, Model: actualModel, StatusCode: http.StatusBadGateway, LatencyMs: int(time.Since(attemptStart).Milliseconds()), Error: domain.SanitizeTraceText(readErr.Error(), 240),
 			})
@@ -216,7 +216,7 @@ func (h *RelayHandler) relayJSONEndpoint(
 		}
 
 		latencyMs := int(time.Since(attemptStart).Milliseconds())
-		h.balancer.ReportSuccess(ch.ID, float64(latencyMs), 0)
+		h.balancer.ReportModelSuccess(ch.ID, model, float64(latencyMs), 0)
 
 		promptTokens, compTokens, cachedTokens := extractUsageFromJSON(respBytes, estPromptTokens)
 		costQuota := CalculateQuotaWithPricing(mp, model, tenant.TierGroup, promptTokens, compTokens, cachedTokens)

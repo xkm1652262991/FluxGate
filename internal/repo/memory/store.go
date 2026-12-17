@@ -729,16 +729,16 @@ func (v ledgerRepoView) BatchPersistUsage(_ context.Context, events []domain.Usa
 	defer v.s.mu.Unlock()
 
 	for _, ev := range events {
+		createdAt := ev.CreatedAt
+		if createdAt.IsZero() {
+			createdAt = time.Now().UTC()
+		}
+		endpoint := ev.Endpoint
+		if endpoint == "" {
+			endpoint = "/v1/chat/completions"
+		}
 		if _, exists := v.s.seenUsageReqs[ev.RequestID]; !exists {
 			v.s.seenUsageReqs[ev.RequestID] = struct{}{}
-			createdAt := ev.CreatedAt
-			if createdAt.IsZero() {
-				createdAt = time.Now().UTC()
-			}
-			endpoint := ev.Endpoint
-			if endpoint == "" {
-				endpoint = "/v1/chat/completions"
-			}
 			v.s.usageLogs = append(v.s.usageLogs, domain.UsageLog{
 				ID:               v.s.nextLogID,
 				RequestID:        ev.RequestID,
@@ -767,6 +767,43 @@ func (v ledgerRepoView) BatchPersistUsage(_ context.Context, events []domain.Usa
 				CreatedAt:        createdAt,
 			})
 			v.s.nextLogID++
+		} else if ev.FinishStatus != "reconciled" {
+			// Upgrade an earlier zero-cost 'reconciled' orphan placeholder if the real event arrives later.
+			for i := len(v.s.usageLogs) - 1; i >= 0; i-- {
+				if v.s.usageLogs[i].RequestID == ev.RequestID {
+					if v.s.usageLogs[i].FinishStatus == "reconciled" && v.s.usageLogs[i].CostQuota == 0 {
+						id := v.s.usageLogs[i].ID
+						v.s.usageLogs[i] = domain.UsageLog{
+							ID:               id,
+							RequestID:        ev.RequestID,
+							TenantID:         ev.TenantID,
+							APIKeyID:         ev.APIKeyID,
+							Endpoint:         endpoint,
+							ChannelID:        ev.ChannelID,
+							ProviderType:     ev.ProviderType,
+							RequestedModel:   ev.RequestedModel,
+							ActualModel:      ev.ActualModel,
+							IsStream:         ev.IsStream,
+							StatusCode:       ev.StatusCode,
+							PromptTokens:     ev.PromptTokens,
+							CompletionTokens: ev.CompletionTokens,
+							ReservedQuota:    ev.ReservedQuota,
+							CostQuota:        ev.CostQuota,
+							TTFTMs:           ev.TTFTMs,
+							TotalLatencyMs:   ev.TotalLatencyMs,
+							RetryCount:       ev.RetryCount,
+							FinishStatus:     ev.FinishStatus,
+							ErrorCode:        ev.ErrorCode,
+							ErrorDetail:      ev.ErrorDetail,
+							RequestSummary:   ev.RequestSummary,
+							ResponseSummary:  ev.ResponseSummary,
+							Attempts:         slices.Clone(ev.Attempts),
+							CreatedAt:        createdAt,
+						}
+					}
+					break
+				}
+			}
 		}
 
 		idem := ledgerIdemKey(ev.RequestID, domain.LedgerEventConsume)

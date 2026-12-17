@@ -128,8 +128,16 @@ fi
 
 echo "==> [4/6] Rolling out fluxgate & web containers (DB/Redis/Kafka untouched)"
 docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --no-build --no-deps fluxgate web </dev/null
-docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --no-build caddy </dev/null
-docker exec fluxgate-caddy caddy reload --config /etc/caddy/Caddyfile >/dev/null 2>&1 || true
+# Single-file bind mounts retain the old inode across git checkout; recreate caddy when Caddyfile diverges.
+HOST_CADDY_SUM="$(sha256sum "${DEPLOY_DIR}/deployments/Caddyfile" | awk '{print $1}')"
+CONT_CADDY_SUM="$(docker exec fluxgate-caddy sha256sum /etc/caddy/Caddyfile 2>/dev/null | awk '{print $1}' || true)"
+if [[ "${HOST_CADDY_SUM}" != "${CONT_CADDY_SUM}" ]]; then
+  echo "    Caddyfile changed on host; recreating fluxgate-caddy to refresh bind-mount inode"
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --no-build --no-deps --force-recreate caddy </dev/null
+else
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --no-build --no-deps caddy </dev/null
+  docker exec fluxgate-caddy caddy reload --config /etc/caddy/Caddyfile >/dev/null 2>&1 || true
+fi
 
 check_health() {
   docker exec fluxgate-server wget -qO- http://127.0.0.1:8080/healthz 2>/dev/null | grep -q '"status":"ok"' || return 1

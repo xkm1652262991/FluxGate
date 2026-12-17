@@ -58,6 +58,8 @@ type LoadBalancer interface {
 	ReleaseInflight(channelID uint64)
 	ReportSuccess(channelID uint64, ttftMs, tpotMs float64)
 	ReportFailure(channelID uint64, statusCode int, retryAfterSec int, slowTTFT bool)
+	ReportModelSuccess(channelID uint64, model string, ttftMs, tpotMs float64)
+	ReportModelFailure(channelID uint64, model string, statusCode int, retryAfterSec int, slowTTFT bool)
 }
 
 // UsageEventSink publishes settled usage events asynchronously (Kafka + WAL fallback).
