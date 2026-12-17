@@ -174,6 +174,9 @@ func (c *Config) applyEnvOverrides() error {
 	if v := strings.TrimSpace(os.Getenv("FLUXGATE_REDIS_ADDR")); v != "" {
 		c.Redis.Addr = v
 	}
+	if v := strings.TrimSpace(os.Getenv("FLUXGATE_REDIS_PASSWORD")); v != "" {
+		c.Redis.Password = v
+	}
 	if v := strings.TrimSpace(os.Getenv("FLUXGATE_KAFKA_BROKERS")); v != "" {
 		switch strings.ToLower(v) {
 		case "none", "disabled", "off":
@@ -191,14 +194,29 @@ func (c *Config) applyEnvOverrides() error {
 			}
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("FLUXGATE_KAFKA_USAGE_TOPIC")); v != "" {
+		c.Kafka.UsageTopic = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FLUXGATE_KAFKA_WAL_DIR")); v != "" {
+		c.Kafka.WALDir = v
+	}
 	if v := strings.TrimSpace(os.Getenv("FLUXGATE_JWT_SECRET")); v != "" {
 		c.Security.JWTSecret = v
 	}
 	if v := strings.TrimSpace(os.Getenv("FLUXGATE_CHANNEL_AES_KEY_HEX")); v != "" {
 		c.Security.ChannelAESKeyHex = v
 	}
+	if v := strings.TrimSpace(os.Getenv("FLUXGATE_ADMIN_USERNAME")); v != "" {
+		c.Security.AdminUsername = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FLUXGATE_ADMIN_PASSWORD")); v != "" {
+		c.Security.AdminPassword = v
+	}
 	if v := strings.TrimSpace(os.Getenv("FLUXGATE_LOG_LEVEL")); v != "" {
 		c.Log.Level = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FLUXGATE_LOG_FORMAT")); v != "" {
+		c.Log.Format = v
 	}
 	return nil
 }

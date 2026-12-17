@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   Check,
   CheckCircle2,
@@ -20,6 +21,8 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Search,
+  Sparkles,
   Trash2,
   X,
   XCircle,
@@ -31,11 +34,13 @@ import {
   createChannel,
   deleteChannel,
   deleteModelPricing,
+  ensureDefaultPricings,
   fetchChannelModels,
   listChannelRuntimeStats,
   listChannels,
   listCredentials,
   listModelPricings,
+  previewChannelModels,
   resetChannelBreaker,
   revealChannelKey,
   testChannel,
@@ -79,6 +84,8 @@ interface ChannelModalState {
   api_key: string;
   apiKeyTouched: boolean;
   modelsText: string;
+  manualModelInput: string;
+  saveAsDraft: boolean;
   mappingRows: MappingRow[];
   tierGroupsText: string;
   priority: number;
@@ -99,6 +106,8 @@ const EMPTY_MODAL: ChannelModalState = {
   api_key: "",
   apiKeyTouched: false,
   modelsText: "gpt-4o, gpt-4o-mini",
+  manualModelInput: "",
+  saveAsDraft: false,
   mappingRows: [],
   tierGroupsText: "default, vip, enterprise",
   priority: 10,
@@ -140,6 +149,28 @@ function rowsToMapRecord(rows: MappingRow[]): Record<string, string> {
   return out;
 }
 
+function parseModelListText(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[,，\n]/)) {
+    const t = part.trim();
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    out.push(t);
+  }
+  return out;
+}
+
+function suggestStandardModelAlias(upstreamModel: string): string {
+  const raw = upstreamModel.trim();
+  const tail = raw.includes("/") ? raw.slice(raw.lastIndexOf("/") + 1) : raw;
+  const cleaned = tail
+    .replace(/-(awq|gptq|fp8|bf16|fp16|int8|int4|prod|deploy)$/i, "")
+    .trim()
+    .toLowerCase();
+  return cleaned || raw.toLowerCase();
+}
+
 export default function ChannelsPage() {
   const [activeTab, setActiveTab] = useState<"channels" | "pricings">("channels");
   const [vendorFilter, setVendorFilter] = useState<string>("all");
@@ -154,6 +185,26 @@ export default function ChannelsPage() {
   const [testResults, setTestResults] = useState<Record<number, ChannelTestResult>>({});
   const [discoverModal, setDiscoverModal] = useState<ChannelModelsDiscoverResult | null>(null);
   const [discoverLoadingId, setDiscoverLoadingId] = useState<number | null>(null);
+  const [discoverQuery, setDiscoverQuery] = useState("");
+  const [discoverFilter, setDiscoverFilter] = useState<"all" | "added" | "existing" | "removed" | "unpriced">("all");
+  const [discoverMode, setDiscoverMode] = useState<"merge" | "replace">("merge");
+  const [discoverSelected, setDiscoverSelected] = useState<string[]>([]);
+  const [discoverMappingDrafts, setDiscoverMappingDrafts] = useState<Record<string, string>>({});
+  const [discoverAliasFor, setDiscoverAliasFor] = useState<string | null>(null);
+  const [discoverAliasInput, setDiscoverAliasInput] = useState("");
+  const [discoverAutoCreatePricings, setDiscoverAutoCreatePricings] = useState(true);
+
+  const [previewResult, setPreviewResult] = useState<ChannelModelsDiscoverResult | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState("");
+  const [previewQuery, setPreviewQuery] = useState("");
+  const [previewFilter, setPreviewFilter] = useState<"all" | "added" | "selected" | "unpriced">("all");
+  const [previewChecked, setPreviewChecked] = useState<string[]>([]);
+
+  const [unpricedNoticeModels, setUnpricedNoticeModels] = useState<string[]>([]);
+  const [creatingPricings, setCreatingPricings] = useState(false);
+  const handledCredQueryRef = useRef(false);
+
   const [copiedChannelId, setCopiedChannelId] = useState<number | null>(null);
   const [copyNotice, setCopyNotice] = useState("");
   const [modalShowKey, setModalShowKey] = useState(false);
@@ -161,6 +212,36 @@ export default function ChannelsPage() {
   const [modalKeyLoading, setModalKeyLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+
+  const pricedLowerSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const p of pricings) {
+      const m = p.model.trim().toLowerCase();
+      if (m) s.add(m);
+    }
+    return s;
+  }, [pricings]);
+
+  const modalModels = useMemo(() => parseModelListText(modal.modelsText), [modal.modelsText]);
+
+  const modalUnpricedModels = useMemo(
+    () => modalModels.filter((m) => !pricedLowerSet.has(m.toLowerCase())),
+    [modalModels, pricedLowerSet],
+  );
+
+  const resetModalPreview = useCallback(() => {
+    setPreviewResult(null);
+    setPreviewError("");
+    setPreviewQuery("");
+    setPreviewFilter("all");
+    setPreviewChecked([]);
+  }, []);
+
+  const closeChannelModal = useCallback(() => {
+    setModal(EMPTY_MODAL);
+    setModalShowKey(false);
+    resetModalPreview();
+  }, [resetModalPreview]);
 
   const loadAll = useCallback(async () => {
     try {
@@ -189,8 +270,40 @@ export default function ChannelsPage() {
     return () => clearInterval(timer);
   }, [loadAll, autoPoll]);
 
+  // Support deep link from /credentials ("用此凭证新建渠道") via ?new_channel_cred=<id>.
+  useEffect(() => {
+    if (handledCredQueryRef.current || credentials.length === 0 || typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const rawCredId = params.get("new_channel_cred");
+    if (!rawCredId) return;
+    const credId = Number(rawCredId);
+    const cred = credentials.find((c) => c.id === credId);
+    handledCredQueryRef.current = true;
+    if (!cred) return;
+    setModalShowKey(false);
+    setModalKeyCopied(false);
+    resetModalPreview();
+    setModal({
+      ...EMPTY_MODAL,
+      open: true,
+      keySource: "credential",
+      credentialId: cred.id,
+      name: `${cred.name}-渠道`,
+      vendor: normalizeVendorKey(cred.vendor, cred.provider_type),
+      provider_type: cred.provider_type,
+      region: cred.region || "",
+      api_version: cred.api_version || "",
+      base_url: cred.base_url,
+      modelsText: "",
+    });
+    params.delete("new_channel_cred");
+    const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}`;
+    window.history.replaceState({}, "", nextUrl);
+  }, [credentials, resetModalPreview]);
+
   const applyCredentialSelection = (credId: number) => {
     const cred = credentials.find((c) => c.id === credId);
+    resetModalPreview();
     if (!cred) {
       setModal((prev) => ({ ...prev, credentialId: credId }));
       return;
@@ -207,6 +320,7 @@ export default function ChannelsPage() {
   };
 
   const applyVendorPreset = (preset: VendorPreset) => {
+    resetModalPreview();
     setModal((prev) => ({
       ...prev,
       name: prev.editingId ? prev.name : preset.nameTemplate,
@@ -225,15 +339,131 @@ export default function ChannelsPage() {
     }));
   };
 
+  const addManualModelsToForm = () => {
+    const incoming = parseModelListText(modal.manualModelInput);
+    if (incoming.length === 0) return;
+    const merged = Array.from(new Set([...parseModelListText(modal.modelsText), ...incoming]));
+    setModal((prev) => ({
+      ...prev,
+      modelsText: merged.join(", "),
+      manualModelInput: "",
+    }));
+  };
+
+  const removeModelFromForm = (target: string) => {
+    const next = parseModelListText(modal.modelsText).filter((m) => m !== target);
+    setModal((prev) => ({ ...prev, modelsText: next.join(", ") }));
+  };
+
+  const handleModalPreviewModels = async () => {
+    setPreviewLoading(true);
+    setPreviewError("");
+    try {
+      if (modal.keySource === "credential" && !modal.credentialId) {
+        setPreviewError("请先选择一条外部凭证，或切换到「渠道独立内联密钥」并填写 Base URL");
+        setPreviewLoading(false);
+        return;
+      }
+      if (!modal.base_url.trim()) {
+        setPreviewError("请先填写接口地址 (Base URL) 再拉取上游模型");
+        setPreviewLoading(false);
+        return;
+      }
+      const res = await previewChannelModels({
+        ...(modal.editingId ? { channel_id: modal.editingId } : {}),
+        ...(modal.keySource === "credential" ? { credential_id: modal.credentialId } : {}),
+        vendor: modal.vendor,
+        provider_type: modal.provider_type,
+        base_url: modal.base_url.trim(),
+        api_version: modal.api_version.trim(),
+        ...(modal.keySource === "inline" && modal.api_key.trim() ? { api_key: modal.api_key.trim() } : {}),
+        current_models: parseModelListText(modal.modelsText),
+        model_mapping: rowsToMapRecord(modal.mappingRows),
+      });
+      setPreviewResult(res);
+      setPreviewQuery("");
+      setPreviewFilter("all");
+      const defaultChecked =
+        (res.added_models && res.added_models.length > 0 ? res.added_models : res.models) || [];
+      setPreviewChecked(defaultChecked);
+    } catch (err) {
+      setPreviewError(err instanceof Error ? err.message : "从上游拉取模型失败");
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const applyPreviewSelection = (mode: "merge" | "replace") => {
+    if (previewChecked.length === 0) return;
+    const current = parseModelListText(modal.modelsText);
+    const next = mode === "replace" ? Array.from(new Set(previewChecked)) : Array.from(new Set([...current, ...previewChecked]));
+    setModal((prev) => ({ ...prev, modelsText: next.join(", ") }));
+    setCopyNotice(
+      mode === "replace"
+        ? `已将勾选的 ${next.length} 个模型替换填入表单`
+        : `已将勾选的 ${previewChecked.length} 个模型合并填入表单（当前共 ${next.length} 个）`,
+    );
+    setTimeout(() => setCopyNotice(""), 2600);
+  };
+
+  const addQuickMappingFromPreview = (upstreamModel: string) => {
+    const alias = suggestStandardModelAlias(upstreamModel);
+    setModal((prev) => {
+      const currentModels = parseModelListText(prev.modelsText);
+      const nextModels = currentModels.includes(alias) ? currentModels : [...currentModels, alias];
+      const existingIdx = prev.mappingRows.findIndex(
+        (r) => r.from.trim().toLowerCase() === alias.toLowerCase() || r.to.trim() === upstreamModel,
+      );
+      const nextRows = [...prev.mappingRows];
+      if (existingIdx >= 0) {
+        nextRows[existingIdx] = { from: alias, to: upstreamModel };
+      } else {
+        nextRows.push({ from: alias, to: upstreamModel });
+      }
+      return {
+        ...prev,
+        modelsText: nextModels.join(", "),
+        mappingRows: nextRows,
+      };
+    });
+    setCopyNotice(`已添加映射 ${alias} → ${upstreamModel} 并加入对外模型列表`);
+    setTimeout(() => setCopyNotice(""), 2600);
+  };
+
+  const handleEnsureDefaultPricings = async (models: string[], alsoRefreshDiscover = false) => {
+    if (models.length === 0) return;
+    setCreatingPricings(true);
+    setError("");
+    try {
+      const res = await ensureDefaultPricings(models);
+      setCopyNotice(res.message);
+      setUnpricedNoticeModels([]);
+      if (alsoRefreshDiscover && discoverModal) {
+        setDiscoverModal((prev) =>
+          prev
+            ? {
+                ...prev,
+                unpriced_models: (prev.unpriced_models || []).filter(
+                  (m) => !models.some((c) => c.toLowerCase() === m.toLowerCase()),
+                ),
+              }
+            : null,
+        );
+      }
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "补录默认计费失败");
+    } finally {
+      setCreatingPricings(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setError("");
     try {
-      const models = modal.modelsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const models = parseModelListText(modal.modelsText);
       const tierGroups = modal.tierGroupsText
         .split(",")
         .map((s) => s.trim())
@@ -242,6 +472,12 @@ export default function ChannelsPage() {
 
       if (modal.keySource === "credential" && !modal.credentialId) {
         setError("请选择外部凭证库中的一条云厂商凭证，或切换到渠道独立内联密钥");
+        setSaving(false);
+        return;
+      }
+
+      if (!modal.saveAsDraft && models.length === 0) {
+        setError("启用中的渠道至少需要配置一个模型：请点击「从上游拉取模型」勾选、手动添加，或勾选「保存为停用草稿」");
         setSaving(false);
         return;
       }
@@ -261,6 +497,7 @@ export default function ChannelsPage() {
           tier_groups: tierGroups,
           priority: Number(modal.priority),
           weight: Number(modal.weight),
+          ...(modal.saveAsDraft ? { status: 2 } : {}),
         });
       } else {
         await updateChannel(modal.editingId, {
@@ -279,10 +516,17 @@ export default function ChannelsPage() {
           tier_groups: tierGroups,
           priority: Number(modal.priority),
           weight: Number(modal.weight),
+          ...(modal.saveAsDraft ? { status: 2 } : {}),
         });
       }
-      setModal(EMPTY_MODAL);
-      setModalShowKey(false);
+      const unpricedAfterSave = models.filter((m) => !pricedLowerSet.has(m.toLowerCase()));
+      setUnpricedNoticeModels(unpricedAfterSave);
+      setCopyNotice(
+        modal.saveAsDraft
+          ? `渠道「${modal.name}」已保存为停用草稿，后续可在列表点击「同步模型」拉取并启用`
+          : `渠道「${modal.name}」已保存并热更新路由（共 ${models.length} 个模型）`,
+      );
+      closeChannelModal();
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存渠道失败");
@@ -389,12 +633,33 @@ export default function ChannelsPage() {
     setDiscoverLoadingId(ch.id);
     setError("");
     try {
-      const res = await fetchChannelModels(ch.id, false);
+      const res = await fetchChannelModels(ch.id, { apply: false });
       setDiscoverModal(res);
+      setDiscoverQuery("");
+      setDiscoverFilter("all");
+      setDiscoverMode("merge");
+      setDiscoverSelected(res.added_models || []);
+      setDiscoverMappingDrafts({});
+      setDiscoverAliasFor(null);
+      setDiscoverAliasInput("");
+      setDiscoverAutoCreatePricings(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : `拉取渠道 #${ch.id} 模型列表失败`);
     } finally {
       setDiscoverLoadingId(null);
+    }
+  };
+
+  const switchDiscoverMode = (nextMode: "merge" | "replace") => {
+    setDiscoverMode(nextMode);
+    if (!discoverModal) return;
+    if (nextMode === "merge") {
+      setDiscoverSelected(discoverModal.added_models || []);
+    } else {
+      const removedSet = new Set((discoverModal.removed_models || []).map((m) => m.toLowerCase()));
+      const keptExisting = (discoverModal.existing_models || []).filter((m) => !removedSet.has(m.toLowerCase()));
+      const merged = Array.from(new Set([...keptExisting, ...(discoverModal.added_models || [])]));
+      setDiscoverSelected(merged);
     }
   };
 
@@ -403,11 +668,46 @@ export default function ChannelsPage() {
     setSaving(true);
     setError("");
     try {
-      const res = await fetchChannelModels(discoverModal.channel_id, true);
+      const mappingAdditions: Record<string, string> = {};
+      const mappedUpstreams = new Set<string>();
+      for (const [upModel, stdAlias] of Object.entries(discoverMappingDrafts)) {
+        const alias = stdAlias.trim();
+        if (alias && alias !== upModel) {
+          mappingAdditions[alias] = upModel;
+          mappedUpstreams.add(upModel);
+        }
+      }
+      // If user configured an alias for an upstream model, route via the alias instead of adding the raw upstream ID twice.
+      const finalSelected = discoverSelected.filter((m) => !mappedUpstreams.has(m));
+      for (const alias of Object.keys(mappingAdditions)) {
+        if (!finalSelected.includes(alias)) {
+          finalSelected.push(alias);
+        }
+      }
+
+      if (discoverMode === "replace" && finalSelected.length === 0) {
+        setError("覆盖同步模式至少需要勾选一个模型");
+        setSaving(false);
+        return;
+      }
+
+      const res = await fetchChannelModels(discoverModal.channel_id, {
+        apply: true,
+        mode: discoverMode,
+        selected_models: finalSelected,
+        ...(Object.keys(mappingAdditions).length > 0 ? { model_mapping_additions: mappingAdditions } : {}),
+        auto_create_pricings: discoverAutoCreatePricings,
+      });
       setDiscoverModal(res);
+      setDiscoverMappingDrafts({});
+      setDiscoverAliasFor(null);
+      if (res.unpriced_models && res.unpriced_models.length > 0) {
+        setUnpricedNoticeModels(res.unpriced_models);
+      }
+      setCopyNotice(res.message);
       await loadAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "合并同步模型失败");
+      setError(err instanceof Error ? err.message : "同步模型失败");
     } finally {
       setSaving(false);
     }
@@ -500,6 +800,7 @@ export default function ChannelsPage() {
                   const firstCred = credentials[0];
                   setModalShowKey(false);
                   setModalKeyCopied(false);
+                  resetModalPreview();
                   setModal({
                     ...EMPTY_MODAL,
                     open: true,
@@ -608,8 +909,43 @@ export default function ChannelsPage() {
           </div>
         )}
         {copyNotice && (
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300">
-            {copyNotice}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300">
+            <span>{copyNotice}</span>
+            <button type="button" onClick={() => setCopyNotice("")} className="text-[11px] opacity-75 hover:opacity-100">
+              关闭
+            </button>
+          </div>
+        )}
+        {unpricedNoticeModels.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+            <div className="flex flex-wrap items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>
+                有 <strong>{unpricedNoticeModels.length}</strong> 个同步/保存的模型尚未配置计费单价（当前将走默认兜底费率）：
+                <code className="ml-1 font-mono text-[11px]">
+                  {unpricedNoticeModels.slice(0, 5).join(", ")}
+                  {unpricedNoticeModels.length > 5 ? ` 等 ${unpricedNoticeModels.length} 个` : ""}
+                </code>
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={creatingPricings}
+                onClick={() => void handleEnsureDefaultPricings(unpricedNoticeModels)}
+                className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {creatingPricings ? "补录中..." : "一键补录默认计费"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setUnpricedNoticeModels([])}
+                className="text-[11px] text-amber-700 hover:underline dark:text-amber-300"
+              >
+                忽略
+              </button>
+            </div>
           </div>
         )}
 
@@ -704,14 +1040,20 @@ export default function ChannelsPage() {
                           </td>
                           <td className="max-w-md px-4 py-3 align-top">
                             <div className="flex flex-wrap gap-1">
-                              {ch.models.map((m) => (
-                                <span
-                                  key={m}
-                                  className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-700 ring-1 ring-slate-200/70 dark:bg-slate-800 dark:text-slate-200 dark:ring-0"
-                                >
-                                  {m}
+                              {(ch.models || []).length === 0 ? (
+                                <span className="inline-flex items-center gap-1 rounded border border-dashed border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] text-amber-700 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300">
+                                  草稿 · 暂未绑定模型（点击右侧「同步模型」拉取）
                                 </span>
-                              ))}
+                              ) : (
+                                (ch.models || []).map((m) => (
+                                  <span
+                                    key={m}
+                                    className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-700 ring-1 ring-slate-200/70 dark:bg-slate-800 dark:text-slate-200 dark:ring-0"
+                                  >
+                                    {m}
+                                  </span>
+                                ))
+                              )}
                             </div>
                             {mappingEntries.length > 0 && (
                               <div className="mt-1.5 flex flex-wrap gap-1">
@@ -808,6 +1150,7 @@ export default function ChannelsPage() {
                                 onClick={() => {
                                   setModalShowKey(false);
                                   setModalKeyCopied(false);
+                                  resetModalPreview();
                                   setModal({
                                     open: true,
                                     editingId: ch.id,
@@ -821,7 +1164,9 @@ export default function ChannelsPage() {
                                     base_url: ch.base_url,
                                     api_key: "",
                                     apiKeyTouched: false,
-                                    modelsText: ch.models.join(", "),
+                                    modelsText: (ch.models || []).join(", "),
+                                    manualModelInput: "",
+                                    saveAsDraft: ch.status === 2,
                                     mappingRows: mapRecordToRows(ch.model_mapping),
                                     tierGroupsText: (ch.tier_groups || ["default"]).join(", "),
                                     priority: ch.priority,
@@ -943,7 +1288,7 @@ export default function ChannelsPage() {
               </h2>
               <button
                 type="button"
-                onClick={() => setModal(EMPTY_MODAL)}
+                onClick={closeChannelModal}
                 className="text-slate-400 hover:text-slate-700 dark:hover:text-white"
               >
                 <X className="h-5 w-5" />
@@ -1181,14 +1526,282 @@ export default function ChannelsPage() {
                 )}
               </div>
 
-              <div>
-                <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">对外开放模型列表（英文逗号分隔）</label>
-                <input
-                  required
-                  value={modal.modelsText}
-                  onChange={(e) => setModal({ ...modal, modelsText: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 font-mono text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-100"
-                />
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-[#090d16]">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2 font-medium text-slate-700 dark:text-slate-200">
+                      <span>对外开放模型列表 ({modalModels.length})</span>
+                      {modalUnpricedModels.length > 0 && (
+                        <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 ring-1 ring-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-500/30">
+                          {modalUnpricedModels.length} 个未定价
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                      支持先从上游实时拉取并勾选，或手工回车/逗号粘贴添加（Azure Deployment 建议手填并配下方映射）
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={previewLoading}
+                      onClick={() => void handleModalPreviewModels()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/40 dark:bg-indigo-500/20 dark:text-indigo-200"
+                    >
+                      <DownloadCloud className={`h-3.5 w-3.5 ${previewLoading ? "animate-bounce" : ""}`} />
+                      {previewLoading ? "正在拉取..." : "从上游拉取模型"}
+                    </button>
+                    {modalModels.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setModal((prev) => ({ ...prev, modelsText: "" }))}
+                        className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-500 hover:text-rose-600 dark:border-slate-700 dark:bg-[#0f1624] dark:text-slate-400"
+                      >
+                        清空
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Selected Model Chips */}
+                {modalModels.length > 0 ? (
+                  <div className="mb-2 flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-slate-200 bg-white p-2 dark:border-slate-800 dark:bg-[#0f1624]">
+                    {modalModels.map((m) => {
+                      const unpriced = !pricedLowerSet.has(m.toLowerCase());
+                      return (
+                        <span
+                          key={m}
+                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+                            unpriced
+                              ? "border-amber-200 bg-amber-50/70 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200"
+                              : "border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200"
+                          }`}
+                          title={unpriced ? "尚未配置计费单价，保存后可一键补录默认计费" : "已配置模型单价"}
+                        >
+                          {m}
+                          {unpriced && <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />}
+                          <button
+                            type="button"
+                            onClick={() => removeModelFromForm(m)}
+                            className="ml-0.5 rounded text-slate-400 hover:text-rose-500"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="mb-2 rounded-lg border border-dashed border-slate-300 bg-white px-3 py-2 text-[11px] text-slate-400 dark:border-slate-700 dark:bg-[#0f1624]">
+                    暂未选择模型。点击右上角「从上游拉取模型」自动探测，或在下方手动输入。
+                  </div>
+                )}
+
+                {/* Quick Manual Add / Comma Paste */}
+                <div className="flex items-center gap-2">
+                  <input
+                    value={modal.manualModelInput}
+                    onChange={(e) => setModal({ ...modal, manualModelInput: e.target.value })}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        addManualModelsToForm();
+                      }
+                    }}
+                    placeholder="手动输入模型名（支持英文逗号批量粘贴，回车添加，如 gpt-4o, deepseek-r1）"
+                    className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-[11px] text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#0f1624] dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={addManualModelsToForm}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#0f1624] dark:text-slate-200"
+                  >
+                    <Plus className="h-3 w-3" />
+                    添加
+                  </button>
+                </div>
+
+                {previewError && (
+                  <div className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+                    {previewError}
+                  </div>
+                )}
+
+                {/* Inline Upstream Discovery Picker */}
+                {previewResult && (() => {
+                  const addedSet = new Set((previewResult.added_models || []).map((m) => m.toLowerCase()));
+                  const unpricedSet = new Set((previewResult.unpriced_models || []).map((m) => m.toLowerCase()));
+                  const checkedSet = new Set(previewChecked);
+                  const q = previewQuery.trim().toLowerCase();
+                  const visibleModels = previewResult.models.filter((m) => {
+                    if (q && !m.toLowerCase().includes(q)) return false;
+                    if (previewFilter === "added") return addedSet.has(m.toLowerCase());
+                    if (previewFilter === "selected") return checkedSet.has(m);
+                    if (previewFilter === "unpriced") return unpricedSet.has(m.toLowerCase());
+                    return true;
+                  });
+                  return (
+                    <div className="mt-3 space-y-2 rounded-xl border border-indigo-200 bg-white p-3 dark:border-indigo-500/30 dark:bg-[#0f1624]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                          {previewResult.message}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={resetModalPreview}
+                          className="text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                        >
+                          收起
+                        </button>
+                      </div>
+                      {previewResult.probe_target && (
+                        <div className="truncate font-mono text-[10px] text-slate-400" title={previewResult.probe_target}>
+                          探测地址: {previewResult.probe_target}
+                        </div>
+                      )}
+                      {previewResult.warning && (
+                        <div className="flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                          <span>{previewResult.warning}</span>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative min-w-[160px] flex-1">
+                          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                          <input
+                            value={previewQuery}
+                            onChange={(e) => setPreviewQuery(e.target.value)}
+                            placeholder="搜索上游模型..."
+                            className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-2.5 text-[11px] text-slate-800 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-100"
+                          />
+                        </div>
+                        <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[10px] dark:border-slate-700 dark:bg-[#090d16]">
+                          {(
+                            [
+                              { k: "all", label: `全部(${previewResult.models.length})` },
+                              { k: "added", label: `新增(${(previewResult.added_models || []).length})` },
+                              { k: "selected", label: `已勾(${previewChecked.length})` },
+                              { k: "unpriced", label: `未定价(${(previewResult.unpriced_models || []).length})` },
+                            ] as const
+                          ).map((tab) => (
+                            <button
+                              key={tab.k}
+                              type="button"
+                              onClick={() => setPreviewFilter(tab.k)}
+                              className={`rounded px-2 py-0.5 font-medium ${
+                                previewFilter === tab.k
+                                  ? "bg-indigo-600 text-white"
+                                  : "text-slate-600 hover:text-slate-900 dark:text-slate-400"
+                              }`}
+                            >
+                              {tab.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500">
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setPreviewChecked(Array.from(new Set([...previewChecked, ...visibleModels])))}
+                            className="font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                          >
+                            全选当前 ({visibleModels.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewChecked(previewResult.added_models || [])}
+                            className="font-medium text-emerald-600 hover:underline dark:text-emerald-400"
+                          >
+                            仅选新增
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewChecked([])}
+                            className="hover:underline"
+                          >
+                            清空勾选
+                          </button>
+                        </div>
+                        <span>已勾选 {previewChecked.length} 项</span>
+                      </div>
+
+                      <div className="max-h-48 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50/50 dark:divide-slate-800 dark:border-slate-800 dark:bg-[#090d16]">
+                        {visibleModels.length === 0 ? (
+                          <div className="px-3 py-4 text-center text-[11px] text-slate-400">无匹配模型</div>
+                        ) : (
+                          visibleModels.map((m) => {
+                            const checked = checkedSet.has(m);
+                            const isAdded = addedSet.has(m.toLowerCase());
+                            const isUnpriced = unpricedSet.has(m.toLowerCase());
+                            return (
+                              <div
+                                key={m}
+                                className="flex items-center justify-between gap-2 px-2.5 py-1.5 hover:bg-slate-100/70 dark:hover:bg-slate-800/40"
+                              >
+                                <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() =>
+                                      setPreviewChecked((prev) =>
+                                        prev.includes(m) ? prev.filter((x) => x !== m) : [...prev, m],
+                                      )
+                                    }
+                                    className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                                  />
+                                  <span className="truncate font-mono text-[11px] text-slate-800 dark:text-slate-100" title={m}>
+                                    {m}
+                                  </span>
+                                  {isAdded && (
+                                    <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.2 text-[9px] font-semibold text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                                      +新增
+                                    </span>
+                                  )}
+                                  {isUnpriced && (
+                                    <span className="shrink-0 rounded bg-amber-50 px-1.5 py-0.2 text-[9px] text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                                      未定价
+                                    </span>
+                                  )}
+                                </label>
+                                <button
+                                  type="button"
+                                  onClick={() => addQuickMappingFromPreview(m)}
+                                  title="将其设为 model_mapping 上游目标并生成标准别名"
+                                  className="inline-flex shrink-0 items-center gap-0.5 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-600 hover:border-indigo-300 hover:text-indigo-600 dark:border-slate-700 dark:bg-[#0f1624] dark:text-slate-300"
+                                >
+                                  <ArrowRight className="h-2.5 w-2.5" />
+                                  设为映射
+                                </button>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={previewChecked.length === 0}
+                          onClick={() => applyPreviewSelection("merge")}
+                          className="rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
+                        >
+                          合并勾选到表单 (+{previewChecked.length})
+                        </button>
+                        <button
+                          type="button"
+                          disabled={previewChecked.length === 0}
+                          onClick={() => applyPreviewSelection("replace")}
+                          className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-40 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-200"
+                        >
+                          替换表单模型
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Visual Model Mapping Editor */}
@@ -1280,86 +1893,383 @@ export default function ChannelsPage() {
                   />
                 </div>
               </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setModal(EMPTY_MODAL)}
-                  className="rounded-lg border border-slate-200 px-4 py-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
-                >
-                  {saving ? "保存中..." : "保存渠道"}
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={modal.saveAsDraft}
+                    onChange={(e) => setModal({ ...modal, saveAsDraft: e.target.checked })}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <span>保存为停用草稿（允许暂不绑定模型，稍后再同步并启用）</span>
+                </label>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={closeChannelModal}
+                    className="rounded-lg border border-slate-200 px-4 py-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                  >
+                    {saving ? "保存中..." : modal.saveAsDraft ? "保存草稿" : "保存渠道"}
+                  </button>
+                </div>
               </div>
             </form>
           </div>
         </div>
       )}
 
-      {/* Discover / Sync Upstream Models Modal */}
-      {discoverModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 px-4 backdrop-blur-xs dark:bg-black/70">
-          <div className="w-full max-w-xl rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-[#0f1624]">
-            <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
-                同步上游模型 · #{discoverModal.channel_id} {discoverModal.channel_name}
-              </h2>
-              <button
-                type="button"
-                onClick={() => setDiscoverModal(null)}
-                className="text-slate-400 hover:text-slate-700 dark:hover:text-white"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-            <p className="mb-3 text-xs text-slate-600 dark:text-slate-400">{discoverModal.message}</p>
-            <div className="max-h-72 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-[#090d16]">
-              <div className="flex flex-wrap gap-1.5">
-                {discoverModal.models.map((m) => {
-                  const isAdded = (discoverModal.added_models || []).includes(m);
-                  return (
-                    <span
-                      key={m}
-                      className={`inline-flex items-center gap-1 rounded px-2 py-1 font-mono text-[11px] ${
-                        isAdded
-                          ? "border border-emerald-300 bg-emerald-50 font-semibold text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300"
-                          : "border border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-[#0f1624] dark:text-slate-300"
-                      }`}
-                    >
-                      {m}
-                      {isAdded && <span className="text-[10px]">+新增</span>}
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-            <div className="mt-4 flex justify-end gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => setDiscoverModal(null)}
-                className="rounded-lg border border-slate-200 px-4 py-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-              >
-                关闭
-              </button>
-              {!discoverModal.applied && (discoverModal.added_models || []).length > 0 && (
+      {/* Discover / Diff-Sync Upstream Models Modal */}
+      {discoverModal && (() => {
+        const addedSet = new Set((discoverModal.added_models || []).map((m) => m.toLowerCase()));
+        const existingList = discoverModal.existing_models || [];
+        const existingSet = new Set(existingList.map((m) => m.toLowerCase()));
+        const removedList = discoverModal.removed_models || [];
+        const removedSet = new Set(removedList.map((m) => m.toLowerCase()));
+        const unpricedSet = new Set((discoverModal.unpriced_models || []).map((m) => m.toLowerCase()));
+        const selectedSet = new Set(discoverSelected);
+
+        // Union of upstream models + removed existing models (so user can inspect/keep/drop stale ones).
+        const unionList: string[] = [];
+        const seenUnion = new Set<string>();
+        for (const m of [...discoverModal.models, ...removedList]) {
+          const lk = m.toLowerCase();
+          if (seenUnion.has(lk)) continue;
+          seenUnion.add(lk);
+          unionList.push(m);
+        }
+
+        const q = discoverQuery.trim().toLowerCase();
+        const visibleList = unionList.filter((m) => {
+          const lk = m.toLowerCase();
+          if (q && !lk.includes(q)) return false;
+          if (discoverFilter === "added") return addedSet.has(lk);
+          if (discoverFilter === "existing") return existingSet.has(lk) && !removedSet.has(lk);
+          if (discoverFilter === "removed") return removedSet.has(lk);
+          if (discoverFilter === "unpriced") return unpricedSet.has(lk);
+          return true;
+        });
+
+        const draftCount = Object.keys(discoverMappingDrafts).length;
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 px-4 backdrop-blur-xs dark:bg-black/70">
+            <div className="max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-[#0f1624]">
+              <div className="mb-3 flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
+                    同步上游模型 · #{discoverModal.channel_id} {discoverModal.channel_name}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">{discoverModal.message}</p>
+                  {discoverModal.probe_target && (
+                    <div className="mt-0.5 truncate font-mono text-[10px] text-slate-400" title={discoverModal.probe_target}>
+                      探测端点: {discoverModal.probe_target}
+                    </div>
+                  )}
+                </div>
                 <button
                   type="button"
-                  disabled={saving}
-                  onClick={() => void handleApplyDiscover()}
-                  className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                  onClick={() => setDiscoverModal(null)}
+                  className="text-slate-400 hover:text-slate-700 dark:hover:text-white"
                 >
-                  {saving ? "写入中..." : `合并 ${(discoverModal.added_models || []).length} 个新增模型到渠道`}
+                  <X className="h-5 w-5" />
                 </button>
+              </div>
+
+              {discoverModal.warning && (
+                <div className="mb-3 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>{discoverModal.warning}</span>
+                </div>
               )}
+
+              {/* Sync Mode & Diff Filter Controls */}
+              {!discoverModal.applied && (
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-2.5 text-xs dark:border-slate-800 dark:bg-[#090d16]">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">同步模式：</span>
+                    <button
+                      type="button"
+                      onClick={() => switchDiscoverMode("merge")}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                        discoverMode === "merge"
+                          ? "bg-indigo-600 text-white"
+                          : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#0f1624] dark:text-slate-300"
+                      }`}
+                    >
+                      增量合并 (保留已有)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => switchDiscoverMode("replace")}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                        discoverMode === "replace"
+                          ? "bg-indigo-600 text-white"
+                          : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#0f1624] dark:text-slate-300"
+                      }`}
+                    >
+                      按勾选覆盖 (可清理下架)
+                    </button>
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    已勾选 <strong className="text-indigo-600 dark:text-indigo-300">{discoverSelected.length}</strong> 项
+                    {draftCount > 0 ? ` · 待写入 ${draftCount} 条别名映射` : ""}
+                  </span>
+                </div>
+              )}
+
+              {/* Search & Diff Tabs */}
+              <div className="mb-2.5 flex flex-wrap items-center gap-2 text-xs">
+                <div className="relative min-w-[180px] flex-1">
+                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                  <input
+                    value={discoverQuery}
+                    onChange={(e) => setDiscoverQuery(e.target.value)}
+                    placeholder="过滤模型 ID..."
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-800 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-100"
+                  />
+                </div>
+                <div className="inline-flex flex-wrap rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px] dark:border-slate-700 dark:bg-[#090d16]">
+                  {(
+                    [
+                      { k: "all", label: `全部(${unionList.length})` },
+                      { k: "added", label: `+新增(${(discoverModal.added_models || []).length})` },
+                      { k: "existing", label: `已有(${Math.max(0, existingList.length - removedList.length)})` },
+                      { k: "removed", label: `已移除(${removedList.length})` },
+                      { k: "unpriced", label: `未定价(${(discoverModal.unpriced_models || []).length})` },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.k}
+                      type="button"
+                      onClick={() => setDiscoverFilter(tab.k)}
+                      className={`rounded px-2 py-0.5 font-medium ${
+                        discoverFilter === tab.k
+                          ? "bg-indigo-600 text-white"
+                          : "text-slate-600 hover:text-slate-900 dark:text-slate-400"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {!discoverModal.applied && (
+                <div className="mb-2 flex items-center justify-between text-[11px] text-slate-500">
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setDiscoverSelected(Array.from(new Set([...discoverSelected, ...visibleList])))}
+                      className="font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                    >
+                      全选当前可见 ({visibleList.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDiscoverSelected(discoverModal.added_models || [])}
+                      className="font-medium text-emerald-600 hover:underline dark:text-emerald-400"
+                    >
+                      仅选新增
+                    </button>
+                    <button type="button" onClick={() => setDiscoverSelected([])} className="hover:underline">
+                      清空勾选
+                    </button>
+                  </div>
+                  <span className="text-[10px]">
+                    {discoverMode === "merge"
+                      ? "合并模式将保留现有模型并追加勾选项"
+                      : "覆盖模式将渠道模型列表精确设为勾选项"}
+                  </span>
+                </div>
+              )}
+
+              <div className="max-h-72 divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 dark:divide-slate-800 dark:border-slate-800 dark:bg-[#090d16]">
+                {visibleList.length === 0 ? (
+                  <div className="px-4 py-8 text-center text-xs text-slate-400">当前筛选下无匹配模型</div>
+                ) : (
+                  visibleList.map((m) => {
+                    const lk = m.toLowerCase();
+                    const isAdded = addedSet.has(lk);
+                    const isRemoved = removedSet.has(lk);
+                    const isUnpriced = unpricedSet.has(lk);
+                    const checked = selectedSet.has(m);
+                    const alias = discoverMappingDrafts[m];
+                    const isEditingAlias = discoverAliasFor === m;
+                    return (
+                      <div key={m} className="px-3 py-2 hover:bg-white/80 dark:hover:bg-slate-800/40">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                            {!discoverModal.applied && (
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() =>
+                                  setDiscoverSelected((prev) =>
+                                    prev.includes(m) ? prev.filter((x) => x !== m) : [...prev, m],
+                                  )
+                                }
+                                className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                              />
+                            )}
+                            <span className="truncate font-mono text-[11px] font-medium text-slate-800 dark:text-slate-100" title={m}>
+                              {m}
+                            </span>
+                            {isAdded && (
+                              <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                                +新增
+                              </span>
+                            )}
+                            {isRemoved && (
+                              <span className="shrink-0 rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">
+                                上游已移除
+                              </span>
+                            )}
+                            {!isAdded && !isRemoved && (
+                              <span className="shrink-0 rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                                已存在
+                              </span>
+                            )}
+                            {isUnpriced && (
+                              <span className="shrink-0 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                                未定价
+                              </span>
+                            )}
+                            {alias && (
+                              <span className="inline-flex shrink-0 items-center gap-1 rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200">
+                                别名: {alias}
+                                <ArrowRight className="h-2.5 w-2.5" />
+                                上游
+                              </span>
+                            )}
+                          </label>
+                          {!discoverModal.applied && !isRemoved && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isEditingAlias) {
+                                  setDiscoverAliasFor(null);
+                                } else {
+                                  setDiscoverAliasFor(m);
+                                  setDiscoverAliasInput(alias || suggestStandardModelAlias(m));
+                                }
+                              }}
+                              className="shrink-0 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-600 hover:border-indigo-300 hover:text-indigo-600 dark:border-slate-700 dark:bg-[#0f1624] dark:text-slate-300"
+                            >
+                              {alias ? "修改别名" : "设别名映射"}
+                            </button>
+                          )}
+                        </div>
+                        {isEditingAlias && !discoverModal.applied && (
+                          <div className="mt-2 flex items-center gap-2 pl-5 text-[11px]">
+                            <input
+                              value={discoverAliasInput}
+                              onChange={(e) => setDiscoverAliasInput(e.target.value)}
+                              placeholder="对外标准模型名（如 deepseek-r1）"
+                              className="flex-1 rounded-lg border border-indigo-300 bg-white px-2.5 py-1 font-mono text-slate-900 outline-none focus:border-indigo-500 dark:border-indigo-500/50 dark:bg-[#0f1624] dark:text-white"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const trimmed = discoverAliasInput.trim();
+                                if (trimmed) {
+                                  setDiscoverMappingDrafts((prev) => ({ ...prev, [m]: trimmed }));
+                                  setDiscoverSelected((prev) => (prev.includes(m) ? prev : [...prev, m]));
+                                }
+                                setDiscoverAliasFor(null);
+                              }}
+                              className="rounded-lg bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-500"
+                            >
+                              确定
+                            </button>
+                            {alias && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDiscoverMappingDrafts((prev) => {
+                                    const next = { ...prev };
+                                    delete next[m];
+                                    return next;
+                                  });
+                                  setDiscoverAliasFor(null);
+                                }}
+                                className="rounded-lg border border-rose-200 px-2 py-1 text-rose-600 hover:bg-rose-50 dark:border-rose-500/30 dark:text-rose-300"
+                              >
+                                移除映射
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Footer Controls */}
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+                {!discoverModal.applied ? (
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={discoverAutoCreatePricings}
+                      onChange={(e) => setDiscoverAutoCreatePricings(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <span>同步时自动为未定价模型创建默认计费草稿</span>
+                  </label>
+                ) : (discoverModal.unpriced_models || []).length > 0 ? (
+                  <button
+                    type="button"
+                    disabled={creatingPricings}
+                    onClick={() => void handleEnsureDefaultPricings(discoverModal.unpriced_models || [], true)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    {creatingPricings
+                      ? "补录中..."
+                      : `一键补录 ${(discoverModal.unpriced_models || []).length} 个未定价模型默认计费`}
+                  </button>
+                ) : (
+                  <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                    所有已同步模型均已配置计费单价
+                  </span>
+                )}
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDiscoverModal(null)}
+                    className="rounded-lg border border-slate-200 px-4 py-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    关闭
+                  </button>
+                  {!discoverModal.applied && (
+                    <button
+                      type="button"
+                      disabled={saving || (discoverSelected.length === 0 && draftCount === 0)}
+                      onClick={() => void handleApplyDiscover()}
+                      className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      {saving
+                        ? "同步中..."
+                        : discoverMode === "replace"
+                          ? `覆盖同步 (${discoverSelected.length} 个模型)`
+                          : `合并选中 (${discoverSelected.length} 个模型)`}
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Upsert Pricing Modal */}
       {pricingModal.open && (

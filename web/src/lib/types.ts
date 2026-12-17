@@ -276,12 +276,48 @@ export interface ChannelTestResult {
 export interface ChannelModelsDiscoverResult {
   channel_id: number;
   channel_name: string;
+  credential_id?: number;
+  credential_name?: string;
   vendor: string;
   provider_type: string;
   base_url: string;
+  probe_target?: string;
   models: string[];
+  existing_models?: string[];
   added_models?: string[];
+  removed_models?: string[];
+  unpriced_models?: string[];
+  synced_models?: string[];
+  sync_mode?: "merge" | "replace" | string;
   applied: boolean;
+  warning?: string;
+  message: string;
+}
+
+export interface PreviewChannelModelsPayload {
+  channel_id?: number;
+  credential_id?: number;
+  vendor?: string;
+  provider_type?: string;
+  base_url?: string;
+  api_version?: string;
+  api_key?: string;
+  extra_headers?: Record<string, string>;
+  current_models?: string[];
+  model_mapping?: Record<string, string>;
+}
+
+export interface FetchChannelModelsOptions {
+  apply?: boolean;
+  mode?: "merge" | "replace";
+  selected_models?: string[];
+  model_mapping_additions?: Record<string, string>;
+  auto_create_pricings?: boolean;
+}
+
+export interface EnsureDefaultPricingsResponse {
+  created: ModelPricing[];
+  created_count: number;
   message: string;
 }
 

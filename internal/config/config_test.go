@@ -39,7 +39,13 @@ mysql:
 
 	t.Setenv("FLUXGATE_PORT", "18080")
 	t.Setenv("FLUXGATE_REDIS_ADDR", "redis.internal:6379")
+	t.Setenv("FLUXGATE_REDIS_PASSWORD", "redis-secret-123")
 	t.Setenv("FLUXGATE_KAFKA_BROKERS", "k1:9092, k2:9092")
+	t.Setenv("FLUXGATE_KAFKA_USAGE_TOPIC", "custom.usage.events")
+	t.Setenv("FLUXGATE_KAFKA_WAL_DIR", "/var/lib/fluxgate/wal")
+	t.Setenv("FLUXGATE_ADMIN_USERNAME", "ops-admin")
+	t.Setenv("FLUXGATE_ADMIN_PASSWORD", "super-strong-pass")
+	t.Setenv("FLUXGATE_LOG_FORMAT", "json")
 
 	cfg, err := Load(cfgPath)
 	if err != nil {
@@ -54,11 +60,20 @@ mysql:
 	if cfg.MySQL.DSN != "user:pass@tcp(db:3306)/fg" {
 		t.Fatalf("unexpected mysql dsn: %q", cfg.MySQL.DSN)
 	}
-	if cfg.Redis.Addr != "redis.internal:6379" {
-		t.Fatalf("unexpected redis addr: %q", cfg.Redis.Addr)
+	if cfg.Redis.Addr != "redis.internal:6379" || cfg.Redis.Password != "redis-secret-123" {
+		t.Fatalf("unexpected redis config: %+v", cfg.Redis)
 	}
 	if len(cfg.Kafka.Brokers) != 2 || cfg.Kafka.Brokers[1] != "k2:9092" {
 		t.Fatalf("unexpected kafka brokers: %+v", cfg.Kafka.Brokers)
+	}
+	if cfg.Kafka.UsageTopic != "custom.usage.events" || cfg.Kafka.WALDir != "/var/lib/fluxgate/wal" {
+		t.Fatalf("unexpected kafka overrides: %+v", cfg.Kafka)
+	}
+	if cfg.Security.AdminUsername != "ops-admin" || cfg.Security.AdminPassword != "super-strong-pass" {
+		t.Fatalf("unexpected admin overrides: %+v", cfg.Security)
+	}
+	if cfg.Log.Format != "json" {
+		t.Fatalf("expected log format json, got %q", cfg.Log.Format)
 	}
 }
 

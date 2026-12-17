@@ -37,17 +37,18 @@ type admittedRequest struct {
 
 // RelayHandler handles OpenAI-compatible data-plane traffic (/v1/chat/completions, /v1/models).
 type RelayHandler struct {
-	cache       *cache.Manager
-	balancer    domain.LoadBalancer
-	adaptors    *adaptor.Registry
-	channelRepo domain.ChannelRepo
-	sink        domain.UsageEventSink
-	rateLimiter domain.RateLimiter
-	quotaMgr    domain.QuotaManager
-	metrics     *observability.Registry
-	aesKey      []byte
-	client      *http.Client
-	log         *slog.Logger
+	cache          *cache.Manager
+	balancer       domain.LoadBalancer
+	adaptors       *adaptor.Registry
+	channelRepo    domain.ChannelRepo
+	sink           domain.UsageEventSink
+	rateLimiter    domain.RateLimiter
+	quotaMgr       domain.QuotaManager
+	metrics        *observability.Registry
+	responsesCache *responsesPrefCache
+	aesKey         []byte
+	client         *http.Client
+	log            *slog.Logger
 }
 
 // NewRelayHandler constructs a RelayHandler with a pooled SSE-friendly HTTP transport.
@@ -71,14 +72,15 @@ func NewRelayHandler(
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
 	return &RelayHandler{
-		cache:       cacheMgr,
-		balancer:    bal,
-		adaptors:    adaptors,
-		channelRepo: channelRepo,
-		sink:        sink,
-		aesKey:      aesKey,
-		client:      &http.Client{Transport: transport},
-		log:         log,
+		cache:          cacheMgr,
+		balancer:       bal,
+		adaptors:       adaptors,
+		channelRepo:    channelRepo,
+		sink:           sink,
+		responsesCache: newResponsesPrefCache(),
+		aesKey:         aesKey,
+		client:         &http.Client{Transport: transport},
+		log:            log,
 	}
 }
 
@@ -278,6 +280,16 @@ func (h *RelayHandler) relayChatCore(
 			continue
 		}
 
+		resolvedModel := adaptor.ResolveModel(ch, req.Model)
+		usedResponses := strings.EqualFold(adp.ProviderType(), adaptor.ProviderTypeOpenAIResponses)
+		if !usedResponses && supportsResponsesFallback(ch.ProviderType) &&
+			(modelExplicitlyRequiresResponses(mp) || h.responsesCache.PrefersResponses(ch.ID, resolvedModel)) {
+			if respAdp, rErr := h.adaptors.Get(adaptor.ProviderTypeOpenAIResponses); rErr == nil {
+				adp = respAdp
+				usedResponses = true
+			}
+		}
+
 		upReq, actualModel, err := adp.BuildRequest(r.Context(), ch, plainKey, req)
 		if err != nil {
 			lastErr = domain.ErrUpstreamFailure("failed to build upstream request", err)
@@ -332,6 +344,77 @@ func (h *RelayHandler) relayChatCore(
 			_ = resp.Body.Close()
 			h.balancer.ReleaseInflight(ch.ID)
 
+			// Auto-switch in-place to OpenAI Responses API when the upstream explicitly rejects
+			// `/v1/chat/completions` for this model and instructs using `/v1/responses`.
+			if !usedResponses && supportsResponsesFallback(ch.ProviderType) && shouldFallbackToResponsesAPI(resp.StatusCode, string(errSnippet)) {
+				if respAdp, rErr := h.adaptors.Get(adaptor.ProviderTypeOpenAIResponses); rErr == nil {
+					attempts = append(attempts, domain.AttemptTrace{
+						Attempt:    len(attempts) + 1,
+						ChannelID:  ch.ID,
+						Provider:   ch.ProviderType,
+						Model:      actualModel,
+						StatusCode: resp.StatusCode,
+						LatencyMs:  int(time.Since(attemptStart).Milliseconds()),
+						Error:      "chat/completions unsupported; auto-switched to /v1/responses",
+					})
+					h.log.Info("auto-switching upstream model from chat/completions to responses api",
+						slog.Uint64("channel_id", ch.ID),
+						slog.String("model", actualModel),
+						slog.Int("status_code", resp.StatusCode),
+					)
+					retryReq, retryActualModel, buildErr := respAdp.BuildRequest(r.Context(), ch, plainKey, req)
+					if buildErr == nil {
+						copyMockHeaders(r, retryReq)
+						adp = respAdp
+						actualModel = retryActualModel
+						usedResponses = true
+						attemptStart = time.Now()
+						h.balancer.AcquireInflight(ch.ID)
+						resp, doErr = h.client.Do(retryReq)
+						if doErr != nil {
+							h.balancer.ReleaseInflight(ch.ID)
+							if r.Context().Err() != nil {
+								attempts = append(attempts, domain.AttemptTrace{
+									Attempt:    len(attempts) + 1,
+									ChannelID:  ch.ID,
+									Provider:   ch.ProviderType,
+									Model:      actualModel,
+									StatusCode: 499,
+									LatencyMs:  int(time.Since(attemptStart).Milliseconds()),
+									Error:      "client_canceled",
+								})
+								h.cleanupPreResponseAbort(reqID, tenant.ID, key.ID, ch, endpoint, actualModel, req.Model, req.Stream, reservedQuota, retryCount, reqStart, "client_canceled", reqSummary, attempts)
+								return
+							}
+							h.balancer.ReportFailure(ch.ID, http.StatusBadGateway, 0, false)
+							attempts = append(attempts, domain.AttemptTrace{
+								Attempt:    len(attempts) + 1,
+								ChannelID:  ch.ID,
+								Provider:   ch.ProviderType,
+								Model:      actualModel,
+								StatusCode: http.StatusBadGateway,
+								LatencyMs:  int(time.Since(attemptStart).Milliseconds()),
+								Error:      domain.SanitizeTraceText(doErr.Error(), 240),
+							})
+							lastErr = domain.ErrUpstreamFailure("upstream responses request failed", doErr)
+							retryCount++
+							continue
+						}
+						if resp.StatusCode < 400 {
+							h.responsesCache.Mark(ch.ID, actualModel)
+							goto handleSuccess
+						}
+						errSnippet, _ = io.ReadAll(io.LimitReader(resp.Body, 4096))
+						_ = resp.Body.Close()
+						h.balancer.ReleaseInflight(ch.ID)
+					}
+				}
+			}
+
+			if usedResponses && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) {
+				h.responsesCache.Clear(ch.ID, actualModel)
+			}
+
 			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 			h.balancer.ReportFailure(ch.ID, resp.StatusCode, retryAfter, false)
 
@@ -343,7 +426,7 @@ func (h *RelayHandler) relayChatCore(
 
 			cleanErr := domain.SanitizeTraceText(string(errSnippet), 240)
 			attempts = append(attempts, domain.AttemptTrace{
-				Attempt:    attempt + 1,
+				Attempt:    len(attempts) + 1,
 				ChannelID:  ch.ID,
 				Provider:   ch.ProviderType,
 				Model:      actualModel,
@@ -361,12 +444,13 @@ func (h *RelayHandler) relayChatCore(
 			continue
 		}
 
+	handleSuccess:
 		if !req.Stream {
 			h.handleNonStreamSuccess(w, r, resp, adp, ch, tenant, key, mp, *req, endpoint, actualModel, reqID, estPromptTokens, reservedQuota, retryCount, attemptStart, reqStart, reqSummary, attempts, anthropicInbound, errWriter)
 			return
 		}
 
-		completed, streamErr, attemptTrace := h.handleStreamAttempt(w, r, resp, adp, ch, tenant, key, mp, *req, endpoint, actualModel, reqID, estPromptTokens, reservedQuota, retryCount, attempt+1, attemptStart, reqStart, reqSummary, attempts, anthropicInbound)
+		completed, streamErr, attemptTrace := h.handleStreamAttempt(w, r, resp, adp, ch, tenant, key, mp, *req, endpoint, actualModel, reqID, estPromptTokens, reservedQuota, retryCount, len(attempts)+1, attemptStart, reqStart, reqSummary, attempts, anthropicInbound)
 		if completed {
 			return
 		}
@@ -722,6 +806,9 @@ func (h *RelayHandler) handleNonStreamSuccess(
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	setFluxGateTelemetryHeaders(w, ch, ttftMs, retryCount, reservedQuota)
+	if adp.ProviderType() == adaptor.ProviderTypeOpenAIResponses {
+		w.Header().Set("X-FluxGate-Upstream-API", "responses")
+	}
 
 	attempts = append(attempts, domain.AttemptTrace{
 		Attempt:    len(attempts) + 1,
@@ -883,6 +970,9 @@ func (h *RelayHandler) handleStreamAttempt(
 				w.Header().Set("Connection", "keep-alive")
 				w.Header().Set("X-Accel-Buffering", "no")
 				setFluxGateTelemetryHeaders(w, ch, ttftMs, retryCount, reservedQuota)
+				if adp.ProviderType() == adaptor.ProviderTypeOpenAIResponses {
+					w.Header().Set("X-FluxGate-Upstream-API", "responses")
+				}
 				w.WriteHeader(http.StatusOK)
 				firstChunkFlushed = true
 				if anthropicInbound {

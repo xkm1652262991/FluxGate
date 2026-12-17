@@ -357,6 +357,91 @@ func (h *Handler) handleTestCredential(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (h *Handler) handleFetchCredentialModels(w http.ResponseWriter, r *http.Request) {
+	if h.credRepo == nil {
+		domain.ErrUpstreamFailure("credential repository not configured", nil).WriteJSON(w)
+		return
+	}
+	id, ok := parseUint64Path(w, r, "id")
+	if !ok {
+		return
+	}
+	cred, err := h.credRepo.GetByID(r.Context(), id)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if cred == nil {
+		domain.ErrNotFound("credential not found").WriteJSON(w)
+		return
+	}
+
+	var plainKey string
+	if strings.TrimSpace(cred.APIKeyCipher) != "" {
+		plainKey, err = crypto.DecryptAESGCM(cred.APIKeyCipher, h.aesKey)
+		if err != nil {
+			domain.ErrUpstreamFailure("failed to decrypt external api key", err).WriteJSON(w)
+			return
+		}
+	}
+
+	synthCh := &domain.Channel{
+		Name:         cred.Name,
+		CredentialID: cred.ID,
+		Vendor:       domain.NormalizeVendor(cred.Vendor, cred.ProviderType),
+		Region:       cred.Region,
+		APIVersion:   cred.APIVersion,
+		ProviderType: cred.ProviderType,
+		BaseURL:      cred.BaseURL,
+		ExtraHeaders: cred.ExtraHeaders,
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	discovered, probeTarget, warning, gwErr := discoverUpstreamModels(ctx, h.httpClient, synthCh, plainKey)
+	if gwErr != nil {
+		gwErr.WriteJSON(w)
+		return
+	}
+
+	var boundModels []string
+	combinedMapping := make(map[string]string)
+	if channels, listErr := h.channelRepo.List(r.Context()); listErr == nil {
+		for i := range channels {
+			ch := &channels[i]
+			if ch.CredentialID != cred.ID {
+				continue
+			}
+			boundModels = append(boundModels, ch.Models...)
+			for k, v := range ch.ModelMapping {
+				combinedMapping[k] = v
+			}
+		}
+	}
+
+	existing, added, removed := computeModelSyncDiff(discovered, boundModels, combinedMapping)
+	unpriced := h.findUnpricedModels(r.Context(), discovered)
+
+	msg := fmt.Sprintf("凭证「%s」共探测到 %d 个上游可用模型（已绑定渠道 %d 个 / 未绑定新增 %d 个）", cred.Name, len(discovered), len(existing), len(added))
+	writeJSON(w, http.StatusOK, domain.ChannelModelsDiscoverResult{
+		CredentialID:   cred.ID,
+		CredentialName: cred.Name,
+		Vendor:         synthCh.Vendor,
+		ProviderType:   cred.ProviderType,
+		BaseURL:        cred.BaseURL,
+		ProbeTarget:    probeTarget,
+		Models:         discovered,
+		ExistingModels: existing,
+		AddedModels:    added,
+		RemovedModels:  removed,
+		UnpricedModels: unpriced,
+		Applied:        false,
+		Warning:        warning,
+		Message:        msg,
+	})
+}
+
 func (h *Handler) handleRegisterModel(w http.ResponseWriter, r *http.Request) {
 	if h.pricingRepo == nil {
 		domain.ErrUpstreamFailure("pricing repository not configured", nil).WriteJSON(w)

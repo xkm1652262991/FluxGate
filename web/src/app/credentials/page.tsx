@@ -4,8 +4,11 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   Check,
   Copy,
+  DownloadCloud,
+  ExternalLink,
   Eye,
   EyeOff,
   KeySquare,
@@ -14,7 +17,9 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   ShieldCheck,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -23,13 +28,15 @@ import { AppShell } from "@/components/AppShell";
 import {
   createCredential,
   deleteCredential,
+  ensureDefaultPricings,
+  fetchCredentialModels,
   listCredentials,
   revealCredential,
   testCredential,
   updateCredential,
 } from "@/lib/api";
 import { copyToClipboard } from "@/lib/clipboard";
-import type { ChannelTestResult, ProviderCredential } from "@/lib/types";
+import type { ChannelModelsDiscoverResult, ChannelTestResult, ProviderCredential } from "@/lib/types";
 import { getVendorMeta, LOCAL_MOCK_URL, VENDOR_META, VENDOR_PRESETS, type VendorKey } from "@/lib/vendors";
 
 const CARD = "rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#0f1624]";
@@ -97,6 +104,11 @@ export default function CredentialsPage() {
 
   const [testingId, setTestingId] = useState<number | null>(null);
   const [testResults, setTestResults] = useState<Record<number, ChannelTestResult>>({});
+  const [probingModelsId, setProbingModelsId] = useState<number | null>(null);
+  const [modelsModal, setModelsModal] = useState<ChannelModelsDiscoverResult | null>(null);
+  const [modelsQuery, setModelsQuery] = useState("");
+  const [modelsFilter, setModelsFilter] = useState<"all" | "added" | "bound" | "unpriced">("all");
+  const [creatingPricings, setCreatingPricings] = useState(false);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState<CredentialFormState>(EMPTY_FORM);
@@ -255,6 +267,35 @@ export default function CredentialsPage() {
       setBanner({ ok: false, text: `凭证测活失败: ${err instanceof Error ? err.message : String(err)}` });
     } finally {
       setTestingId(null);
+    }
+  }
+
+  async function handleFetchCredentialModels(c: ProviderCredential) {
+    setProbingModelsId(c.id);
+    try {
+      const res = await fetchCredentialModels(c.id);
+      setModelsModal(res);
+      setModelsQuery("");
+      setModelsFilter("all");
+    } catch (err) {
+      setBanner({ ok: false, text: `探测凭证可用模型失败: ${err instanceof Error ? err.message : String(err)}` });
+    } finally {
+      setProbingModelsId(null);
+    }
+  }
+
+  async function handleEnsureUnpricedFromModal() {
+    const targets = modelsModal?.unpriced_models || [];
+    if (targets.length === 0) return;
+    setCreatingPricings(true);
+    try {
+      const res = await ensureDefaultPricings(targets);
+      setBanner({ ok: true, text: res.message });
+      setModelsModal((prev) => (prev ? { ...prev, unpriced_models: [] } : null));
+    } catch (err) {
+      setBanner({ ok: false, text: `补录默认计费失败: ${err instanceof Error ? err.message : String(err)}` });
+    } finally {
+      setCreatingPricings(false);
     }
   }
 
@@ -627,6 +668,16 @@ export default function CredentialsPage() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => void handleFetchCredentialModels(cred)}
+                      disabled={probingModelsId === cred.id}
+                      title="使用此凭证探测上游开放的模型清单"
+                      className="flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-60 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300"
+                    >
+                      <DownloadCloud className={`h-3.5 w-3.5 ${probingModelsId === cred.id ? "animate-bounce" : ""}`} />
+                      {probingModelsId === cred.id ? "拉取中..." : "探测模型"}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => openEditModal(cred)}
                       className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                     >
@@ -940,6 +991,174 @@ export default function CredentialsPage() {
           </div>
         </div>
       )}
+      {/* Credential Available Models Discovery Modal */}
+      {modelsModal && (() => {
+        const addedSet = new Set((modelsModal.added_models || []).map((m) => m.toLowerCase()));
+        const boundSet = new Set((modelsModal.existing_models || []).map((m) => m.toLowerCase()));
+        const unpricedSet = new Set((modelsModal.unpriced_models || []).map((m) => m.toLowerCase()));
+        const q = modelsQuery.trim().toLowerCase();
+        const visible = modelsModal.models.filter((m) => {
+          const lk = m.toLowerCase();
+          if (q && !lk.includes(q)) return false;
+          if (modelsFilter === "added") return addedSet.has(lk);
+          if (modelsFilter === "bound") return boundSet.has(lk);
+          if (modelsFilter === "unpriced") return unpricedSet.has(lk);
+          return true;
+        });
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-xs dark:bg-black/70">
+            <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-[#0f1624]">
+              <div className="mb-3 flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                    凭证可用模型探测 · #{modelsModal.credential_id} {modelsModal.credential_name}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">{modelsModal.message}</p>
+                  {modelsModal.probe_target && (
+                    <div className="mt-0.5 truncate font-mono text-[10px] text-slate-400" title={modelsModal.probe_target}>
+                      探测地址: {modelsModal.probe_target}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setModelsModal(null)}
+                  className="text-slate-400 hover:text-slate-700 dark:hover:text-white"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              {modelsModal.warning && (
+                <div className="mb-3 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>{modelsModal.warning}</span>
+                </div>
+              )}
+
+              <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+                <div className="relative min-w-[180px] flex-1">
+                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                  <input
+                    value={modelsQuery}
+                    onChange={(e) => setModelsQuery(e.target.value)}
+                    placeholder="搜索上游模型 ID..."
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-800 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-[#090d16] dark:text-slate-100"
+                  />
+                </div>
+                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px] dark:border-slate-700 dark:bg-[#090d16]">
+                  {(
+                    [
+                      { k: "all", label: `全部(${modelsModal.models.length})` },
+                      { k: "added", label: `未绑定(${(modelsModal.added_models || []).length})` },
+                      { k: "bound", label: `已绑定(${(modelsModal.existing_models || []).length})` },
+                      { k: "unpriced", label: `未定价(${(modelsModal.unpriced_models || []).length})` },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.k}
+                      type="button"
+                      onClick={() => setModelsFilter(tab.k)}
+                      className={`rounded px-2 py-0.5 font-medium ${
+                        modelsFilter === tab.k
+                          ? "bg-indigo-600 text-white"
+                          : "text-slate-600 hover:text-slate-900 dark:text-slate-400"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="max-h-72 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-[#090d16]">
+                {visible.length === 0 ? (
+                  <div className="py-6 text-center text-xs text-slate-400">当前筛选下无匹配模型</div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {visible.map((m) => {
+                      const lk = m.toLowerCase();
+                      const isAdded = addedSet.has(lk);
+                      const isUnpriced = unpricedSet.has(lk);
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={async () => {
+                            const ok = await copyToClipboard(m);
+                            if (ok) {
+                              setBanner({ ok: true, text: `已复制模型标识「${m}」` });
+                            }
+                          }}
+                          title="点击复制模型 ID"
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11px] transition hover:border-indigo-400 ${
+                            isAdded
+                              ? "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-200"
+                              : "border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-[#0f1624] dark:text-slate-200"
+                          }`}
+                        >
+                          <span>{m}</span>
+                          {isAdded ? (
+                            <span className="rounded bg-emerald-600/15 px-1 text-[9px] font-semibold text-emerald-700 dark:text-emerald-300">
+                              待绑定
+                            </span>
+                          ) : (
+                            <span className="rounded bg-slate-200/80 px-1 text-[9px] text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                              已绑定
+                            </span>
+                          )}
+                          {isUnpriced && (
+                            <span className="rounded bg-amber-500/15 px-1 text-[9px] text-amber-700 dark:text-amber-300">
+                              未定价
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs">
+                {(modelsModal.unpriced_models || []).length > 0 ? (
+                  <button
+                    type="button"
+                    disabled={creatingPricings}
+                    onClick={() => void handleEnsureUnpricedFromModal()}
+                    className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    {creatingPricings
+                      ? "补录中..."
+                      : `一键补录 ${(modelsModal.unpriced_models || []).length} 个未定价模型默认计费`}
+                  </button>
+                ) : (
+                  <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                    探测到的模型均已存在计费单价
+                  </span>
+                )}
+                <div className="flex items-center gap-2">
+                  <Link
+                    href={`/channels?new_channel_cred=${modelsModal.credential_id}`}
+                    className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3.5 py-2 font-semibold text-white hover:bg-indigo-500"
+                  >
+                    用此凭证新建渠道
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={() => setModelsModal(null)}
+                    className="rounded-lg border border-slate-200 px-4 py-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    关闭
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </AppShell>
   );
 }

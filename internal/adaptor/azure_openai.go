@@ -76,6 +76,9 @@ func BuildUpstreamURL(ch *domain.Channel, actualModel, endpointSuffix string) st
 		if endpointSuffix == "/v1/models" {
 			return fmt.Sprintf("%s/openai/models?api-version=%s", base, url.QueryEscape(apiVer))
 		}
+		if endpointSuffix == "/v1/responses" {
+			return fmt.Sprintf("%s/openai/responses?api-version=%s", base, url.QueryEscape(apiVer))
+		}
 		opPath := strings.TrimPrefix(endpointSuffix, "/v1")
 		if opPath == "" {
 			opPath = "/chat/completions"

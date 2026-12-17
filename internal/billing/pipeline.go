@@ -276,13 +276,14 @@ func NewKafkaPipeline(
 	}
 
 	kp.writer = &kafka.Writer{
-		Addr:         kafka.TCP(brokers...),
-		Topic:        topic,
-		Balancer:     &kafka.Hash{}, // Preserves per-tenant_id ordering across partitions.
-		RequiredAcks: kafka.RequireOne,
-		BatchTimeout: 20 * time.Millisecond,
-		WriteTimeout: kp.writeTimeout,
-		MaxAttempts:  1,
+		Addr:                   kafka.TCP(brokers...),
+		Topic:                  topic,
+		Balancer:               &kafka.Hash{}, // Preserves per-tenant_id ordering across partitions.
+		RequiredAcks:           kafka.RequireOne,
+		BatchTimeout:           20 * time.Millisecond,
+		WriteTimeout:           kp.writeTimeout,
+		MaxAttempts:            1,
+		AllowAutoTopicCreation: true,
 	}
 
 	kp.wg.Add(1)

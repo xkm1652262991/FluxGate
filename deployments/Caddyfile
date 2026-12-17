@@ -1,0 +1,26 @@
+# FluxGate Reverse Proxy Configuration
+# - Bare IP (no domain yet): keep SITE_ADDRESS=:80 (default) in deployments/.env.prod
+# - With a domain later:     set SITE_ADDRESS=gateway.example.com for automatic Let's Encrypt HTTPS
+
+{$SITE_ADDRESS::80} {
+	# Backend API, SSE streams, and health/metrics endpoints
+	# Intentionally omit response compression here so text/event-stream (SSE) chunks flush immediately.
+	@backend path /v1/* /api/* /healthz /readyz /metrics
+	handle @backend {
+		reverse_proxy fluxgate:8080 {
+			flush_interval -1
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 180s
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+
+	# Next.js observability console
+	handle {
+		encode zstd gzip
+		reverse_proxy web:3000
+	}
+}

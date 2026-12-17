@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -457,17 +458,19 @@ func runUpstreamProbe(
 	return res
 }
 
-func parseUpstreamModelIDs(raw []byte) []string {
+func parseUpstreamModelPage(raw []byte) ([]string, bool, string) {
 	var parsed struct {
 		Data []struct {
 			ID    string `json:"id"`
 			Model string `json:"model"`
 			Name  string `json:"name"`
 		} `json:"data"`
-		Models []json.RawMessage `json:"models"`
+		Models  []json.RawMessage `json:"models"`
+		HasMore bool              `json:"has_more"`
+		LastID  string            `json:"last_id"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil
+		return nil, false, ""
 	}
 
 	seen := make(map[string]struct{})
@@ -515,8 +518,444 @@ func parseUpstreamModelIDs(raw []byte) []string {
 			}
 		}
 	}
+	return out, parsed.HasMore, strings.TrimSpace(parsed.LastID)
+}
+
+func parseUpstreamModelIDs(raw []byte) []string {
+	out, _, _ := parseUpstreamModelPage(raw)
 	sort.Strings(out)
 	return out
+}
+
+const maxDiscoveryPages = 10
+
+func appendQueryParams(rawURL string, params map[string]string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	q := u.Query()
+	for k, v := range params {
+		if v != "" {
+			q.Set(k, v)
+		}
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func fetchUpstreamPage(
+	ctx context.Context,
+	client *http.Client,
+	ch *domain.Channel,
+	plainKey string,
+	targetURL string,
+) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	adaptor.ApplyUpstreamAuth(req, ch, plainKey)
+	resp, doErr := client.Do(req)
+	if doErr != nil {
+		return 0, nil, doErr
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	return resp.StatusCode, raw, nil
+}
+
+func discoverUpstreamModels(
+	ctx context.Context,
+	client *http.Client,
+	ch *domain.Channel,
+	plainKey string,
+) (models []string, probeTarget string, warning string, gwErr *domain.GatewayError) {
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	provider := strings.ToLower(strings.TrimSpace(ch.ProviderType))
+	vendor := domain.NormalizeVendor(ch.Vendor, provider)
+	modelsURL := adaptor.BuildUpstreamURL(ch, "", "/v1/models")
+	probeTarget = modelsURL
+
+	seen := make(map[string]struct{})
+	all := make([]string, 0, 32)
+	addAll := func(items []string) {
+		for _, m := range items {
+			if _, ok := seen[m]; ok {
+				continue
+			}
+			seen[m] = struct{}{}
+			all = append(all, m)
+		}
+	}
+
+	if provider == "anthropic" {
+		afterID := ""
+		truncated := false
+		for page := 0; page < maxDiscoveryPages; page++ {
+			params := map[string]string{"limit": "100"}
+			if afterID != "" {
+				params["after_id"] = afterID
+			}
+			pageURL := appendQueryParams(modelsURL, params)
+			if page == 0 {
+				probeTarget = pageURL
+			}
+			status, raw, err := fetchUpstreamPage(ctx, client, ch, plainKey, pageURL)
+			if err != nil {
+				return nil, probeTarget, "", domain.ErrUpstreamFailure("拉取 Anthropic 上游模型列表失败", err)
+			}
+			if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
+				return nil, probeTarget, "", domain.ErrUpstreamFailure(
+					fmt.Sprintf("当前 Anthropic 上游不支持自动列出 /v1/models（HTTP %d），请直接在表单中手动填写模型名或套用厂商预设模板", status),
+					nil,
+				)
+			}
+			if status >= 400 {
+				snippet := domain.SanitizeTraceText(string(raw), 240)
+				return nil, probeTarget, "", domain.ErrUpstreamFailure(fmt.Sprintf("上游返回 HTTP %d: %s", status, snippet), nil)
+			}
+			pageModels, hasMore, lastID := parseUpstreamModelPage(raw)
+			addAll(pageModels)
+			if !hasMore || lastID == "" || lastID == afterID {
+				break
+			}
+			afterID = lastID
+			if page == maxDiscoveryPages-1 {
+				truncated = true
+			}
+		}
+		if truncated {
+			warning = fmt.Sprintf("Anthropic 上游模型数量较多，已自动翻页拉取前 %d 页（共 %d 个模型）。", maxDiscoveryPages, len(all))
+		}
+		sort.Strings(all)
+		return all, probeTarget, warning, nil
+	}
+
+	status, raw, err := fetchUpstreamPage(ctx, client, ch, plainKey, modelsURL)
+	if err != nil {
+		return nil, probeTarget, "", domain.ErrUpstreamFailure("上游模型列表拉取请求失败", err)
+	}
+
+	// Fallback to Ollama native /api/tags for private clusters if /v1/models is not exposed.
+	if (status == http.StatusNotFound || status == http.StatusMethodNotAllowed) && vendor == domain.VendorPrivate {
+		ollamaURL := adaptor.NormalizeBaseURL(ch.BaseURL, "/v1") + "/api/tags"
+		if oStatus, oRaw, oErr := fetchUpstreamPage(ctx, client, ch, plainKey, ollamaURL); oErr == nil && oStatus >= 200 && oStatus < 300 {
+			pageModels, _, _ := parseUpstreamModelPage(oRaw)
+			addAll(pageModels)
+			sort.Strings(all)
+			probeTarget = ollamaURL
+			warning = "上游未开放 /v1/models，已自动回退至 Ollama /api/tags 成功拉取模型列表。"
+			return all, probeTarget, warning, nil
+		}
+	}
+
+	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
+		if provider == "azure_openai" {
+			return nil, probeTarget, "", domain.ErrUpstreamFailure(
+				fmt.Sprintf("Azure 上游未开放模型列表接口（HTTP %d）；Azure 路由实际依赖 Deployment 名称，请直接在表单中手动填写标准模型并配置 model_mapping 映射", status),
+				nil,
+			)
+		}
+		return nil, probeTarget, "", domain.ErrUpstreamFailure(
+			fmt.Sprintf("该上游端点不支持自动发现 /v1/models（HTTP %d），请直接在表单中手动填写模型名或使用预设模板", status),
+			nil,
+		)
+	}
+	if status >= 400 {
+		snippet := domain.SanitizeTraceText(string(raw), 240)
+		return nil, probeTarget, "", domain.ErrUpstreamFailure(fmt.Sprintf("上游返回 HTTP %d: %s", status, snippet), nil)
+	}
+
+	pageModels, _, _ := parseUpstreamModelPage(raw)
+	addAll(pageModels)
+	sort.Strings(all)
+
+	if provider == "azure_openai" {
+		warning = "提示：微软云 Azure /openai/models 返回的是区域可用基础模型目录，而非您实际创建的 Deployment 名称；实际路由以 Deployment 为准，请核对并在「模型别名映射」中配置 标准名 -> Deployment ID。"
+	}
+	return all, probeTarget, warning, nil
+}
+
+// computeModelSyncDiff computes added and removed models while respecting model_mapping aliases.
+func computeModelSyncDiff(discovered, existingModels []string, mapping map[string]string) (existing, added, removed []string) {
+	existing = cleanStringSlice(existingModels)
+	if existing == nil {
+		existing = []string{}
+	}
+
+	coveredLower := make(map[string]struct{}, len(existing)*2)
+	for _, m := range existing {
+		lm := strings.ToLower(m)
+		coveredLower[lm] = struct{}{}
+		if mapping != nil {
+			if target, ok := mapping[m]; ok && strings.TrimSpace(target) != "" {
+				coveredLower[strings.ToLower(strings.TrimSpace(target))] = struct{}{}
+			} else {
+				for k, v := range mapping {
+					if strings.EqualFold(strings.TrimSpace(k), m) && strings.TrimSpace(v) != "" {
+						coveredLower[strings.ToLower(strings.TrimSpace(v))] = struct{}{}
+						break
+					}
+				}
+			}
+		}
+	}
+
+	discoveredLower := make(map[string]struct{}, len(discovered))
+	added = make([]string, 0)
+	for _, m := range discovered {
+		lm := strings.ToLower(strings.TrimSpace(m))
+		discoveredLower[lm] = struct{}{}
+		if _, ok := coveredLower[lm]; !ok {
+			added = append(added, m)
+		}
+	}
+
+	removed = make([]string, 0)
+	for _, m := range existing {
+		lm := strings.ToLower(m)
+		if _, ok := discoveredLower[lm]; ok {
+			continue
+		}
+		mappedFound := false
+		if mapping != nil {
+			for k, v := range mapping {
+				if strings.EqualFold(strings.TrimSpace(k), m) {
+					if _, ok := discoveredLower[strings.ToLower(strings.TrimSpace(v))]; ok {
+						mappedFound = true
+					}
+					break
+				}
+			}
+		}
+		if !mappedFound {
+			removed = append(removed, m)
+		}
+	}
+	return existing, added, removed
+}
+
+func (h *Handler) findUnpricedModels(ctx context.Context, models []string) []string {
+	cleaned := cleanStringSlice(models)
+	if len(cleaned) == 0 {
+		return nil
+	}
+	var pricings []domain.ModelPricing
+	if h.pricingRepo != nil {
+		var err error
+		pricings, err = h.pricingRepo.List(ctx)
+		if err != nil {
+			return nil
+		}
+	} else {
+		pricings = domain.Stage8SeedPricings()
+	}
+	pricedSet := make(map[string]struct{}, len(pricings))
+	for _, p := range pricings {
+		k := strings.ToLower(strings.TrimSpace(p.Model))
+		if k != "" {
+			pricedSet[k] = struct{}{}
+		}
+	}
+	unpriced := make([]string, 0)
+	for _, m := range cleaned {
+		if _, ok := pricedSet[strings.ToLower(m)]; !ok {
+			unpriced = append(unpriced, m)
+		}
+	}
+	sort.Strings(unpriced)
+	return unpriced
+}
+
+func (h *Handler) ensureDefaultPricingsForModels(ctx context.Context, models []string) ([]domain.ModelPricing, error) {
+	if h.pricingRepo == nil {
+		return nil, nil
+	}
+	unpriced := h.findUnpricedModels(ctx, models)
+	if len(unpriced) == 0 {
+		return nil, nil
+	}
+	created := make([]domain.ModelPricing, 0, len(unpriced))
+	for _, m := range unpriced {
+		p := domain.DefaultPricingForModel(m, inferModelType(m))
+		if err := h.pricingRepo.Upsert(ctx, &p); err != nil {
+			return created, err
+		}
+		created = append(created, p)
+	}
+	if len(created) > 0 && h.cache != nil {
+		h.cache.InvalidatePricings(ctx)
+	}
+	return created, nil
+}
+
+func (h *Handler) handlePreviewChannelModels(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ChannelID     uint64            `json:"channel_id"`
+		CredentialID  uint64            `json:"credential_id"`
+		Vendor        string            `json:"vendor"`
+		ProviderType  string            `json:"provider_type"`
+		BaseURL       string            `json:"base_url"`
+		APIVersion    string            `json:"api_version"`
+		APIKey        string            `json:"api_key"`
+		ExtraHeaders  map[string]string `json:"extra_headers"`
+		CurrentModels []string          `json:"current_models"`
+		ModelMapping  map[string]string `json:"model_mapping"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
+		return
+	}
+
+	synth := &domain.Channel{
+		Vendor:       strings.TrimSpace(body.Vendor),
+		ProviderType: strings.ToLower(strings.TrimSpace(body.ProviderType)),
+		BaseURL:      strings.TrimSpace(body.BaseURL),
+		APIVersion:   strings.TrimSpace(body.APIVersion),
+		ExtraHeaders: cleanStringMap(body.ExtraHeaders),
+	}
+	plainKey := strings.TrimSpace(body.APIKey)
+	var credName string
+	var chName string
+	existingModels := cleanStringSlice(body.CurrentModels)
+	mapping := cleanStringMap(body.ModelMapping)
+
+	if body.CredentialID > 0 {
+		if h.credRepo == nil {
+			domain.ErrUpstreamFailure("credential repository not configured", nil).WriteJSON(w)
+			return
+		}
+		cred, err := h.credRepo.GetByID(r.Context(), body.CredentialID)
+		if err != nil {
+			writeRepoError(w, err)
+			return
+		}
+		if cred == nil {
+			domain.ErrNotFound("provider credential not found").WriteJSON(w)
+			return
+		}
+		credName = cred.Name
+		if synth.ProviderType == "" {
+			synth.ProviderType = cred.ProviderType
+		}
+		if synth.Vendor == "" {
+			synth.Vendor = cred.Vendor
+		}
+		if synth.BaseURL == "" {
+			synth.BaseURL = cred.BaseURL
+		}
+		if synth.APIVersion == "" {
+			synth.APIVersion = cred.APIVersion
+		}
+		if len(synth.ExtraHeaders) == 0 {
+			synth.ExtraHeaders = cred.ExtraHeaders
+		}
+		if plainKey == "" && strings.TrimSpace(cred.APIKeyCipher) != "" {
+			dec, decErr := crypto.DecryptAESGCM(cred.APIKeyCipher, h.aesKey)
+			if decErr != nil {
+				domain.ErrUpstreamFailure("failed to decrypt provider credential api key", decErr).WriteJSON(w)
+				return
+			}
+			plainKey = dec
+		}
+	}
+
+	if body.ChannelID > 0 {
+		ch, err := h.channelRepo.GetByID(r.Context(), body.ChannelID)
+		if err != nil {
+			writeRepoError(w, err)
+			return
+		}
+		if ch == nil {
+			domain.ErrNotFound("channel not found").WriteJSON(w)
+			return
+		}
+		chName = ch.Name
+		if synth.ProviderType == "" {
+			synth.ProviderType = ch.ProviderType
+		}
+		if synth.Vendor == "" {
+			synth.Vendor = ch.Vendor
+		}
+		if synth.BaseURL == "" {
+			synth.BaseURL = ch.BaseURL
+		}
+		if synth.APIVersion == "" {
+			synth.APIVersion = ch.APIVersion
+		}
+		if len(synth.ExtraHeaders) == 0 && body.CredentialID == 0 {
+			synth.ExtraHeaders = ch.ExtraHeaders
+		}
+		if plainKey == "" && body.CredentialID == 0 && strings.TrimSpace(ch.APIKeyCipher) != "" {
+			dec, decErr := crypto.DecryptAESGCM(ch.APIKeyCipher, h.aesKey)
+			if decErr != nil {
+				domain.ErrUpstreamFailure("failed to decrypt channel api key", decErr).WriteJSON(w)
+				return
+			}
+			plainKey = dec
+		}
+		if body.CurrentModels == nil {
+			existingModels = ch.Models
+		}
+		if body.ModelMapping == nil {
+			mapping = ch.ModelMapping
+		}
+	}
+
+	if synth.BaseURL == "" {
+		domain.ErrInvalidRequest("请先填写接口地址 (Base URL) 或选择外部凭证后再拉取模型", nil).WriteJSON(w)
+		return
+	}
+	if synth.ProviderType == "" {
+		synth.ProviderType = "openai"
+	}
+	if !isValidProviderType(synth.ProviderType) {
+		domain.ErrInvalidRequest("invalid provider_type (must be openai, azure_openai, anthropic, or mock)", nil).WriteJSON(w)
+		return
+	}
+	synth.Vendor = domain.NormalizeVendor(synth.Vendor, synth.ProviderType)
+	if synth.ProviderType == "azure_openai" && synth.APIVersion == "" {
+		synth.APIVersion = adaptor.DefaultAzureAPIVersion
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	discovered, probeTarget, warning, gwErr := discoverUpstreamModels(ctx, h.httpClient, synth, plainKey)
+	if gwErr != nil {
+		gwErr.WriteJSON(w)
+		return
+	}
+
+	existing, added, removed := computeModelSyncDiff(discovered, existingModels, mapping)
+	unpriced := h.findUnpricedModels(r.Context(), discovered)
+
+	msg := fmt.Sprintf("已从上游拉取 %d 个可用模型（对比当前表单：+%d 新增 / %d 未出现在上游）", len(discovered), len(added), len(removed))
+	if len(existing) == 0 {
+		msg = fmt.Sprintf("已从上游拉取 %d 个可用模型，请勾选需要对外开放的模型填入表单", len(discovered))
+	}
+
+	writeJSON(w, http.StatusOK, domain.ChannelModelsDiscoverResult{
+		ChannelID:      body.ChannelID,
+		ChannelName:    chName,
+		CredentialID:   body.CredentialID,
+		CredentialName: credName,
+		Vendor:         synth.Vendor,
+		ProviderType:   synth.ProviderType,
+		BaseURL:        synth.BaseURL,
+		ProbeTarget:    probeTarget,
+		Models:         discovered,
+		ExistingModels: existing,
+		AddedModels:    added,
+		RemovedModels:  removed,
+		UnpricedModels: unpriced,
+		Applied:        false,
+		Warning:        warning,
+		Message:        msg,
+	})
 }
 
 func (h *Handler) handleFetchChannelModels(w http.ResponseWriter, r *http.Request) {
@@ -535,10 +974,23 @@ func (h *Handler) handleFetchChannelModels(w http.ResponseWriter, r *http.Reques
 	}
 
 	var body struct {
-		Apply bool `json:"apply"`
+		Apply                 bool              `json:"apply"`
+		Mode                  string            `json:"mode"` // merge (default) | replace
+		SelectedModels        []string          `json:"selected_models"`
+		ModelMappingAdditions map[string]string `json:"model_mapping_additions"`
+		AutoCreatePricings    bool              `json:"auto_create_pricings"`
 	}
 	if err := decodeOptionalJSON(r, &body); err != nil {
 		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
+		return
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(body.Mode))
+	if mode == "" {
+		mode = "merge"
+	}
+	if mode != "merge" && mode != "replace" {
+		domain.ErrInvalidRequest("invalid sync mode (must be merge or replace)", nil).WriteJSON(w)
 		return
 	}
 
@@ -548,75 +1000,162 @@ func (h *Handler) handleFetchChannelModels(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	modelsURL := adaptor.BuildUpstreamURL(ch, "", "/v1/models")
-	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
-	if err != nil {
-		domain.ErrUpstreamFailure("failed to build models discovery request", err).WriteJSON(w)
-		return
-	}
-	adaptor.ApplyUpstreamAuth(req, ch, plainKey)
-
-	client := h.httpClient
-	if client == nil {
-		client = &http.Client{Timeout: 12 * time.Second}
-	}
-	resp, doErr := client.Do(req)
-	if doErr != nil {
-		domain.ErrUpstreamFailure("upstream models discovery request failed", doErr).WriteJSON(w)
-		return
-	}
-	defer resp.Body.Close()
-
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-	if resp.StatusCode >= 400 {
-		snippet := domain.SanitizeTraceText(string(raw), 240)
-		domain.ErrUpstreamFailure(fmt.Sprintf("upstream returned status %d: %s", resp.StatusCode, snippet), nil).WriteJSON(w)
+	discovered, probeTarget, warning, gwErr := discoverUpstreamModels(ctx, h.httpClient, ch, plainKey)
+	if gwErr != nil {
+		gwErr.WriteJSON(w)
 		return
 	}
 
-	discovered := parseUpstreamModelIDs(raw)
-	existingSet := make(map[string]struct{}, len(ch.Models))
-	for _, m := range ch.Models {
-		existingSet[strings.TrimSpace(m)] = struct{}{}
-	}
-	added := make([]string, 0)
-	for _, m := range discovered {
-		if _, exists := existingSet[m]; !exists {
-			added = append(added, m)
-		}
-	}
+	existing, added, removed := computeModelSyncDiff(discovered, ch.Models, ch.ModelMapping)
+	mappingAdditions := cleanStringMap(body.ModelMappingAdditions)
 
 	applied := false
-	msg := fmt.Sprintf("从上游拉取到 %d 个模型，其中 %d 个为本渠道新增模型", len(discovered), len(added))
-	if body.Apply && len(added) > 0 {
-		ch.Models = append(ch.Models, added...)
-		if err := h.channelRepo.Update(r.Context(), ch); err != nil {
-			writeRepoError(w, err)
-			return
+	syncedModels := existing
+	msg := fmt.Sprintf("从上游拉取到 %d 个模型（+%d 新增 / %d 上游未返回）", len(discovered), len(added), len(removed))
+
+	if body.Apply {
+		var nextModels []string
+		changed := false
+
+		if mode == "replace" {
+			selected := cleanStringSlice(body.SelectedModels)
+			if len(selected) == 0 {
+				domain.ErrInvalidRequest("覆盖同步模式至少需要勾选一个模型", nil).WriteJSON(w)
+				return
+			}
+			nextModels = selected
+			changed = !slices.Equal(existing, nextModels)
+		} else {
+			nextModels = slices.Clone(existing)
+			toAdd := added
+			if body.SelectedModels != nil {
+				toAdd = cleanStringSlice(body.SelectedModels)
+			}
+			for _, m := range toAdd {
+				if !channelHasModel(&domain.Channel{Models: nextModels}, m) {
+					nextModels = append(nextModels, m)
+					changed = true
+				}
+			}
 		}
-		if h.cache != nil {
-			h.cache.InvalidateRoutes(r.Context())
+
+		if len(mappingAdditions) > 0 {
+			if ch.ModelMapping == nil {
+				ch.ModelMapping = make(map[string]string, len(mappingAdditions))
+			}
+			for stdName, upName := range mappingAdditions {
+				if ch.ModelMapping[stdName] != upName {
+					ch.ModelMapping[stdName] = upName
+					changed = true
+				}
+				if !channelHasModel(&domain.Channel{Models: nextModels}, stdName) {
+					nextModels = append(nextModels, stdName)
+					changed = true
+				}
+			}
 		}
+
+		if changed {
+			ch.Models = nextModels
+			if err := h.channelRepo.Update(r.Context(), ch); err != nil {
+				writeRepoError(w, err)
+				return
+			}
+			if h.cache != nil {
+				h.cache.InvalidateRoutes(r.Context())
+			}
+		}
+
+		createdPricingCount := 0
+		if body.AutoCreatePricings {
+			created, pErr := h.ensureDefaultPricingsForModels(r.Context(), ch.Models)
+			if pErr != nil {
+				writeRepoError(w, pErr)
+				return
+			}
+			createdPricingCount = len(created)
+		}
+
 		applied = true
-		msg = fmt.Sprintf("已合并 %d 个上游新增模型并热更新渠道路由", len(added))
-	} else if body.Apply && len(added) == 0 {
-		applied = true
-		msg = "上游模型已全部存在于当前渠道列表，无需变更"
+		syncedModels = cleanStringSlice(ch.Models)
+		existing, _, removed = computeModelSyncDiff(discovered, syncedModels, ch.ModelMapping)
+
+		if mode == "replace" {
+			msg = fmt.Sprintf("已按勾选列表覆盖同步，当前渠道共承载 %d 个模型并热更新路由", len(syncedModels))
+		} else if changed {
+			msg = fmt.Sprintf("已合并同步模型并热更新渠道路由（当前共 %d 个模型）", len(syncedModels))
+		} else {
+			msg = "所选模型已全部存在于当前渠道列表，无需变更"
+		}
+		if createdPricingCount > 0 {
+			msg += fmt.Sprintf("，同时为 %d 个新模型补录了默认计费单价", createdPricingCount)
+		}
 	}
 
+	unpricedScope := discovered
+	if applied {
+		unpricedScope = syncedModels
+	}
+	unpriced := h.findUnpricedModels(r.Context(), unpricedScope)
+
 	writeJSON(w, http.StatusOK, domain.ChannelModelsDiscoverResult{
-		ChannelID:    ch.ID,
-		ChannelName:  ch.Name,
-		Vendor:       domain.NormalizeVendor(ch.Vendor, ch.ProviderType),
-		ProviderType: ch.ProviderType,
-		BaseURL:      ch.BaseURL,
-		Models:       discovered,
-		AddedModels:  added,
-		Applied:      applied,
-		Message:      msg,
+		ChannelID:      ch.ID,
+		ChannelName:    ch.Name,
+		CredentialID:   ch.CredentialID,
+		CredentialName: ch.CredentialName,
+		Vendor:         domain.NormalizeVendor(ch.Vendor, ch.ProviderType),
+		ProviderType:   ch.ProviderType,
+		BaseURL:        ch.BaseURL,
+		ProbeTarget:    probeTarget,
+		Models:         discovered,
+		ExistingModels: existing,
+		AddedModels:    added,
+		RemovedModels:  removed,
+		UnpricedModels: unpriced,
+		SyncedModels:   syncedModels,
+		SyncMode:       mode,
+		Applied:        applied,
+		Warning:        warning,
+		Message:        msg,
+	})
+}
+
+func (h *Handler) handleEnsureDefaultPricings(w http.ResponseWriter, r *http.Request) {
+	if h.pricingRepo == nil {
+		domain.ErrUpstreamFailure("pricing repository not configured", nil).WriteJSON(w)
+		return
+	}
+	var body struct {
+		Models []string `json:"models"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		domain.ErrInvalidRequest("invalid JSON payload", err).WriteJSON(w)
+		return
+	}
+	models := cleanStringSlice(body.Models)
+	if len(models) == 0 {
+		domain.ErrInvalidRequest("models list is required", nil).WriteJSON(w)
+		return
+	}
+	created, err := h.ensureDefaultPricingsForModels(r.Context(), models)
+	if err != nil {
+		writeRepoError(w, err)
+		return
+	}
+	if created == nil {
+		created = []domain.ModelPricing{}
+	}
+	msg := fmt.Sprintf("已为 %d 个未定价模型创建默认计费草稿并热更新定价缓存", len(created))
+	if len(created) == 0 {
+		msg = "所选模型均已配置计费单价，无需重复补录"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"created":       created,
+		"created_count": len(created),
+		"message":       msg,
 	})
 }
 

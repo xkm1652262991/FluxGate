@@ -153,17 +153,26 @@ type ChannelTestResult struct {
 	ModelsFound  []string `json:"models_found,omitempty"`
 }
 
-// ChannelModelsDiscoverResult captures upstream model discovery and optional merge into channel.models.
+// ChannelModelsDiscoverResult captures upstream model discovery, diff analysis, and optional channel sync.
 type ChannelModelsDiscoverResult struct {
-	ChannelID    uint64   `json:"channel_id"`
-	ChannelName  string   `json:"channel_name"`
-	Vendor       string   `json:"vendor"`
-	ProviderType string   `json:"provider_type"`
-	BaseURL      string   `json:"base_url"`
-	Models       []string `json:"models"`
-	AddedModels  []string `json:"added_models,omitempty"`
-	Applied      bool     `json:"applied"`
-	Message      string   `json:"message"`
+	ChannelID      uint64   `json:"channel_id"`
+	ChannelName    string   `json:"channel_name"`
+	CredentialID   uint64   `json:"credential_id,omitempty"`
+	CredentialName string   `json:"credential_name,omitempty"`
+	Vendor         string   `json:"vendor"`
+	ProviderType   string   `json:"provider_type"`
+	BaseURL        string   `json:"base_url"`
+	ProbeTarget    string   `json:"probe_target,omitempty"`
+	Models         []string `json:"models"`
+	ExistingModels []string `json:"existing_models,omitempty"`
+	AddedModels    []string `json:"added_models,omitempty"`
+	RemovedModels  []string `json:"removed_models,omitempty"`
+	UnpricedModels []string `json:"unpriced_models,omitempty"`
+	SyncedModels   []string `json:"synced_models,omitempty"`
+	SyncMode       string   `json:"sync_mode,omitempty"`
+	Applied        bool     `json:"applied"`
+	Warning        string   `json:"warning,omitempty"`
+	Message        string   `json:"message"`
 }
 
 // ModelCatalogBinding represents one channel serving a canonical model (optionally rewritten via model_mapping).
@@ -356,4 +365,52 @@ func Stage8SeedPricings() []ModelPricing {
 		ApplyCatalogMetadataDefaults(&all[i])
 	}
 	return all
+}
+
+// DefaultPricingForModel constructs a sensible starter ModelPricing entry for an unpriced model,
+// preferring built-in seed pricings when available and otherwise inferring rates from modelType.
+func DefaultPricingForModel(model, modelType string) ModelPricing {
+	trimmed := strings.TrimSpace(model)
+	key := strings.ToLower(trimmed)
+	for _, seed := range Stage8SeedPricings() {
+		if strings.ToLower(strings.TrimSpace(seed.Model)) == key {
+			seed.ID = 0
+			seed.Model = trimmed
+			seed.Status = 1
+			return seed
+		}
+	}
+
+	mt := strings.ToLower(strings.TrimSpace(modelType))
+	if mt == "" {
+		mt = "chat"
+	}
+	p := ModelPricing{
+		Model:     trimmed,
+		ModelType: mt,
+		Status:    1,
+	}
+	switch mt {
+	case "embedding":
+		p.InputMicroPer1K = 20
+		p.CachedInputMicro1K = 20
+	case "rerank":
+		p.InputMicroPer1K = 25
+		p.CachedInputMicro1K = 25
+	case "image":
+		p.PerCallMicro = 20000
+	case "audio_tts":
+		p.InputMicroPer1K = 7500
+		p.CachedInputMicro1K = 7500
+	case "audio_stt":
+		p.InputMicroPer1K = 50000
+		p.CachedInputMicro1K = 50000
+	default:
+		p.ModelType = "chat"
+		p.InputMicroPer1K = 500
+		p.OutputMicroPer1K = 1500
+		p.CachedInputMicro1K = 250
+	}
+	ApplyCatalogMetadataDefaults(&p)
+	return p
 }

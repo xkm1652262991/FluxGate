@@ -11,11 +11,14 @@ import type {
   ChatMessage,
   CreateAPIKeyResponse,
   EmbeddingResponse,
+  EnsureDefaultPricingsResponse,
+  FetchChannelModelsOptions,
   HealthStatus,
   ImageGenerationResponse,
   MetricsOverview,
   ModelCatalogResponse,
   ModelPricing,
+  PreviewChannelModelsPayload,
   ProviderCredential,
   QuotaLedgerEntry,
   RegisterModelPayload,
@@ -30,7 +33,16 @@ import type {
   UsageLog,
 } from "./types";
 
-const API_BASE = (process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8080").replace(/\/+$/, "");
+const rawApiBase = process.env.NEXT_PUBLIC_API_BASE;
+const API_BASE = (
+  rawApiBase !== undefined
+    ? rawApiBase
+    : typeof window !== "undefined" &&
+        window.location.hostname !== "localhost" &&
+        window.location.hostname !== "127.0.0.1"
+      ? ""
+      : "http://127.0.0.1:8080"
+).replace(/\/+$/, "");
 
 const ADMIN_TOKEN_KEY = "fluxgate_admin_token";
 const PLAYGROUND_KEY_STORAGE = "fluxgate_playground_api_key";
@@ -120,6 +132,35 @@ export async function fetchHealth(): Promise<HealthStatus> {
   const resp = await fetch(`${API_BASE}/healthz`, { cache: "no-store" });
   if (!resp.ok) throw new Error(`健康检查失败：${resp.status}`);
   return (await resp.json()) as HealthStatus;
+}
+
+export async function fetchKeyModels(apiKey: string, signal?: AbortSignal): Promise<string[]> {
+  const trimmed = apiKey.trim();
+  if (!trimmed) return [];
+  const resp = await fetch(`${API_BASE}/v1/models`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${trimmed}`,
+    },
+    cache: "no-store",
+    signal,
+  });
+  const text = await resp.text();
+  let parsed: { data?: Array<{ id?: string }>; error?: { message?: string }; message?: string } = {};
+  if (text) {
+    try {
+      parsed = JSON.parse(text) as typeof parsed;
+    } catch {
+      parsed = { message: text };
+    }
+  }
+  if (!resp.ok) {
+    throw new Error(parsed.error?.message || parsed.message || `HTTP ${resp.status}`);
+  }
+  const ids = (parsed.data || [])
+    .map((m) => (m.id || "").trim())
+    .filter(Boolean);
+  return Array.from(new Set(ids));
 }
 
 export async function loginAdmin(username: string, password: string): Promise<{ token: string; expires_at: string; username: string }> {
@@ -258,6 +299,7 @@ export async function createChannel(payload: {
   tier_groups: string[];
   priority: number;
   weight: number;
+  status?: number;
 }): Promise<Channel> {
   return adminFetch<Channel>("/api/admin/channels", {
     method: "POST",
@@ -306,10 +348,30 @@ export async function testChannel(id: number, model?: string): Promise<ChannelTe
   });
 }
 
-export async function fetchChannelModels(id: number, apply = false): Promise<ChannelModelsDiscoverResult> {
+export async function previewChannelModels(
+  payload: PreviewChannelModelsPayload,
+): Promise<ChannelModelsDiscoverResult> {
+  return adminFetch<ChannelModelsDiscoverResult>("/api/admin/channels/fetch-models-preview", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchChannelModels(
+  id: number,
+  options: boolean | FetchChannelModelsOptions = false,
+): Promise<ChannelModelsDiscoverResult> {
+  const body: FetchChannelModelsOptions = typeof options === "boolean" ? { apply: options } : options;
   return adminFetch<ChannelModelsDiscoverResult>(`/api/admin/channels/${id}/fetch-models`, {
     method: "POST",
-    body: JSON.stringify({ apply }),
+    body: JSON.stringify(body),
+  });
+}
+
+export async function ensureDefaultPricings(models: string[]): Promise<EnsureDefaultPricingsResponse> {
+  return adminFetch<EnsureDefaultPricingsResponse>("/api/admin/pricings/ensure-defaults", {
+    method: "POST",
+    body: JSON.stringify({ models }),
   });
 }
 
@@ -507,6 +569,13 @@ export async function testCredential(id: number, model?: string): Promise<Channe
   return adminFetch<ChannelTestResult>(`/api/admin/credentials/${id}/test`, {
     method: "POST",
     body: JSON.stringify(model ? { model } : {}),
+  });
+}
+
+export async function fetchCredentialModels(id: number): Promise<ChannelModelsDiscoverResult> {
+  return adminFetch<ChannelModelsDiscoverResult>(`/api/admin/credentials/${id}/fetch-models`, {
+    method: "POST",
+    body: JSON.stringify({}),
   });
 }
 

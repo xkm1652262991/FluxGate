@@ -8,6 +8,7 @@ import {
   Image as ImageIcon,
   Layers,
   Mic,
+  RefreshCw,
   Send,
   Sparkles,
   Square,
@@ -24,6 +25,7 @@ import {
   callEmbeddings,
   callImageGenerations,
   callRerank,
+  fetchKeyModels,
   getSavedPlaygroundKey,
   setSavedPlaygroundKey,
   streamAnthropicMessages,
@@ -92,9 +94,27 @@ const SAMPLE_TOOLS = [
   },
 ];
 
+const DEFAULT_CHAT_MODELS = [
+  "gpt-4o",
+  "gpt-4o-mini",
+  "deepseek-chat",
+  "deepseek-reasoner",
+  "claude-3-5-sonnet",
+];
+
+const DEFAULT_ANTHROPIC_MODELS = [
+  "claude-3-5-sonnet",
+  "gpt-4o",
+  "deepseek-reasoner",
+];
+
 export default function PlaygroundPage() {
   const [endpointMode, setEndpointMode] = useState<EndpointTab>("chat");
   const [apiKey, setApiKey] = useState("");
+  const [keyModels, setKeyModels] = useState<string[] | null>(null);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelsError, setModelsError] = useState("");
+  const [modelsReloadTick, setModelsReloadTick] = useState(0);
   const [model, setModel] = useState("gpt-4o");
   const [stream, setStream] = useState(true);
   const [maxTokens, setMaxTokens] = useState(256);
@@ -158,6 +178,51 @@ export default function PlaygroundPage() {
   useEffect(() => {
     setApiKey(getSavedPlaygroundKey());
   }, []);
+
+  useEffect(() => {
+    const trimmed = apiKey.trim();
+    if (!trimmed) {
+      setKeyModels(null);
+      setModelsError("");
+      setLoadingModels(false);
+      return;
+    }
+
+    const ac = new AbortController();
+    const timer = setTimeout(async () => {
+      setLoadingModels(true);
+      setModelsError("");
+      try {
+        const list = await fetchKeyModels(trimmed, ac.signal);
+        if (ac.signal.aborted) return;
+        setKeyModels(list);
+        if (list.length > 0) {
+          setModel((prev) => (list.includes(prev) ? prev : list[0]));
+          setAnthModel((prev) => {
+            if (list.includes(prev)) return prev;
+            const preferred = list.find((m) => m.toLowerCase().includes("claude"));
+            return preferred || list[0];
+          });
+        }
+      } catch (err) {
+        if (ac.signal.aborted) return;
+        setKeyModels(null);
+        setModelsError(err instanceof Error ? err.message : "拉取模型列表失败");
+      } finally {
+        if (!ac.signal.aborted) {
+          setLoadingModels(false);
+        }
+      }
+    }, 250);
+
+    return () => {
+      clearTimeout(timer);
+      ac.abort();
+    };
+  }, [apiKey, modelsReloadTick]);
+
+  const chatModelOptions = keyModels !== null ? keyModels : DEFAULT_CHAT_MODELS;
+  const anthModelOptions = keyModels !== null ? keyModels : DEFAULT_ANTHROPIC_MODELS;
 
   useEffect(() => {
     return () => {
@@ -554,14 +619,49 @@ export default function PlaygroundPage() {
           {endpointMode === "chat" && (
             <>
               <div className="md:col-span-3">
-                <label className="mb-1 block text-slate-600 dark:text-slate-400">目标模型</label>
-                <select value={model} onChange={(e) => setModel(e.target.value)} className={selectCls}>
-                  <option value="gpt-4o">gpt-4o</option>
-                  <option value="gpt-4o-mini">gpt-4o-mini</option>
-                  <option value="deepseek-chat">deepseek-chat</option>
-                  <option value="deepseek-reasoner">deepseek-reasoner (深度思考)</option>
-                  <option value="claude-3-5-sonnet">claude-3-5-sonnet</option>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="text-slate-600 dark:text-slate-400">
+                    目标模型
+                    {keyModels !== null && (
+                      <span className="ml-1.5 text-[10px] text-emerald-600 dark:text-emerald-400">
+                        (Key 已授权 {keyModels.length} 个)
+                      </span>
+                    )}
+                  </label>
+                  {apiKey.trim() && (
+                    <button
+                      type="button"
+                      disabled={loadingModels}
+                      onClick={() => setModelsReloadTick((t) => t + 1)}
+                      title="按当前 Key 重新拉取 /v1/models"
+                      className="inline-flex items-center gap-1 text-[10px] font-medium text-indigo-600 hover:underline disabled:opacity-50 dark:text-indigo-400"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${loadingModels ? "animate-spin" : ""}`} />
+                      {loadingModels ? "拉取中" : "同步模型"}
+                    </button>
+                  )}
+                </div>
+                <select
+                  value={chatModelOptions.includes(model) ? model : chatModelOptions[0] || ""}
+                  onChange={(e) => setModel(e.target.value)}
+                  disabled={chatModelOptions.length === 0}
+                  className={`${selectCls} font-mono`}
+                >
+                  {chatModelOptions.length === 0 ? (
+                    <option value="">当前 Key 无可用模型</option>
+                  ) : (
+                    chatModelOptions.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))
+                  )}
                 </select>
+                {modelsError && (
+                  <p className="mt-1 text-[10px] text-rose-500 dark:text-rose-400" title={modelsError}>
+                    拉取 Key 模型失败：{modelsError}
+                  </p>
+                )}
               </div>
               <div className="md:col-span-1">
                 <label className="mb-1 block text-slate-600 dark:text-slate-400">Max Tok</label>
@@ -589,12 +689,49 @@ export default function PlaygroundPage() {
           {endpointMode === "anthropic" && (
             <>
               <div className="md:col-span-4">
-                <label className="mb-1 block text-slate-600 dark:text-slate-400">Anthropic 入站目标模型</label>
-                <select value={anthModel} onChange={(e) => setAnthModel(e.target.value)} className={selectCls}>
-                  <option value="claude-3-5-sonnet">claude-3-5-sonnet（直连 Anthropic 渠道）</option>
-                  <option value="gpt-4o">gpt-4o（经 /v1/messages 跨协议转译至 OpenAI）</option>
-                  <option value="deepseek-reasoner">deepseek-reasoner（思维链反向封装 thinking_delta）</option>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="text-slate-600 dark:text-slate-400">
+                    Anthropic 入站目标模型
+                    {keyModels !== null && (
+                      <span className="ml-1.5 text-[10px] text-emerald-600 dark:text-emerald-400">
+                        (Key 已授权 {keyModels.length} 个)
+                      </span>
+                    )}
+                  </label>
+                  {apiKey.trim() && (
+                    <button
+                      type="button"
+                      disabled={loadingModels}
+                      onClick={() => setModelsReloadTick((t) => t + 1)}
+                      title="按当前 Key 重新拉取 /v1/models"
+                      className="inline-flex items-center gap-1 text-[10px] font-medium text-indigo-600 hover:underline disabled:opacity-50 dark:text-indigo-400"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${loadingModels ? "animate-spin" : ""}`} />
+                      {loadingModels ? "拉取中" : "同步模型"}
+                    </button>
+                  )}
+                </div>
+                <select
+                  value={anthModelOptions.includes(anthModel) ? anthModel : anthModelOptions[0] || ""}
+                  onChange={(e) => setAnthModel(e.target.value)}
+                  disabled={anthModelOptions.length === 0}
+                  className={`${selectCls} font-mono`}
+                >
+                  {anthModelOptions.length === 0 ? (
+                    <option value="">当前 Key 无可用模型</option>
+                  ) : (
+                    anthModelOptions.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))
+                  )}
                 </select>
+                {modelsError && (
+                  <p className="mt-1 text-[10px] text-rose-500 dark:text-rose-400" title={modelsError}>
+                    拉取 Key 模型失败：{modelsError}
+                  </p>
+                )}
               </div>
               <div className="md:col-span-2">
                 <label className="mb-1 block text-slate-600 dark:text-slate-400">Max Tokens</label>

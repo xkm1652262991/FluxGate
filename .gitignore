@@ -13,11 +13,15 @@ data/
 configs/config.local.yaml
 .env
 .env.*
+!.env.example
+!.env.*.example
+!deployments/.env.*.example
 
 # Frontend dependencies & build outputs
 web/node_modules/
 web/.next/
 web/out/
+*.tsbuildinfo
 
 # IDE & OS metadata
 .idea/

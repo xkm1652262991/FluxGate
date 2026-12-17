@@ -1,11 +1,13 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.24-alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 WORKDIR /src
 
+ARG GOPROXY=https://proxy.golang.org,direct
+
 ENV GOTOOLCHAIN=auto \
-    GOPROXY=https://goproxy.cn,direct \
+    GOPROXY=${GOPROXY} \
     CGO_ENABLED=0
 
 RUN apk add --no-cache git ca-certificates

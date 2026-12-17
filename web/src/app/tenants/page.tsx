@@ -179,10 +179,37 @@ function KeyScopeAndExpiryFields({
   );
 }
 
+const SELECTED_TENANT_STORAGE = "fluxgate_selected_tenant_id";
+
+function readPersistedTenantId(): number | null {
+  if (typeof window === "undefined") return null;
+  const fromQuery = new URLSearchParams(window.location.search).get("tenant_id");
+  if (fromQuery) {
+    const parsed = Number(fromQuery);
+    if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  }
+  const saved = window.localStorage.getItem(SELECTED_TENANT_STORAGE);
+  if (saved) {
+    const parsed = Number(saved);
+    if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+
+function persistTenantId(id: number): void {
+  if (typeof window === "undefined" || !Number.isInteger(id) || id <= 0) return;
+  window.localStorage.setItem(SELECTED_TENANT_STORAGE, String(id));
+  const url = new URL(window.location.href);
+  if (url.searchParams.get("tenant_id") !== String(id)) {
+    url.searchParams.set("tenant_id", String(id));
+    window.history.replaceState(null, "", url.toString());
+  }
+}
+
 export default function TenantsPage() {
   const router = useRouter();
   const [tenants, setTenants] = useState<Tenant[]>([]);
-  const [selectedTenantId, setSelectedTenantId] = useState<number>(1);
+  const [selectedTenantId, setSelectedTenantId] = useState<number | null>(null);
   const [keys, setKeys] = useState<APIKey[]>([]);
   const [ledger, setLedger] = useState<QuotaLedgerEntry[]>([]);
   const [logs, setLogs] = useState<UsageLog[]>([]);
@@ -246,15 +273,24 @@ export default function TenantsPage() {
   const [accessCheckingId, setAccessCheckingId] = useState<number | null>(null);
   const [accessCheckResult, setAccessCheckResult] = useState<APIKeyAccessCheckResult | null>(null);
 
-  const loadAll = useCallback(async () => {
+  const selectTenant = useCallback((id: number) => {
+    setSelectedTenantId(id);
+    persistTenantId(id);
+  }, []);
+
+  const loadAll = useCallback(async (overrideTenantId?: number) => {
     try {
       const ts = await listTenants();
       setTenants(ts);
+      const desiredId = overrideTenantId ?? selectedTenantId ?? readPersistedTenantId();
       const activeId =
-        ts.find((t) => t.id === selectedTenantId)?.id ?? ts[0]?.id ?? 1;
+        (desiredId != null ? ts.find((t) => t.id === desiredId)?.id : undefined) ??
+        ts[0]?.id ??
+        1;
       if (activeId !== selectedTenantId) {
         setSelectedTenantId(activeId);
       }
+      persistTenantId(activeId);
       const [ks, ld, lg, cat] = await Promise.all([
         listAPIKeys(activeId),
         listLedgerEntries(activeId, 30),
@@ -327,8 +363,8 @@ export default function TenantsPage() {
       setShowNewTenant(false);
       setTenantName("");
       setTenantBudgetPeriod("none");
-      setSelectedTenantId(created.id);
-      await loadAll();
+      selectTenant(created.id);
+      await loadAll(created.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : "创建租户失败");
     }
@@ -561,8 +597,8 @@ export default function TenantsPage() {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <select
-              value={selectedTenantId}
-              onChange={(e) => setSelectedTenantId(Number(e.target.value))}
+              value={selectedTenantId ?? ""}
+              onChange={(e) => selectTenant(Number(e.target.value))}
               className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-900 shadow-sm outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-[#0f1624] dark:text-white dark:shadow-none"
             >
               {tenants.map((t) => (

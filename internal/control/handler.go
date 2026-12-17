@@ -107,10 +107,12 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/admin/credentials/{id}", h.withAdminAuth(h.handleDeleteCredential))
 	mux.HandleFunc("POST /api/admin/credentials/{id}/reveal", h.withAdminAuth(h.handleRevealCredential))
 	mux.HandleFunc("POST /api/admin/credentials/{id}/test", h.withAdminAuth(h.handleTestCredential))
+	mux.HandleFunc("POST /api/admin/credentials/{id}/fetch-models", h.withAdminAuth(h.handleFetchCredentialModels))
 
 	mux.HandleFunc("GET /api/admin/channels", h.withAdminAuth(h.handleListChannels))
 	mux.HandleFunc("GET /api/admin/channels/runtime-stats", h.withAdminAuth(h.handleChannelRuntimeStats))
 	mux.HandleFunc("POST /api/admin/channels", h.withAdminAuth(h.handleCreateChannel))
+	mux.HandleFunc("POST /api/admin/channels/fetch-models-preview", h.withAdminAuth(h.handlePreviewChannelModels))
 	mux.HandleFunc("PATCH /api/admin/channels/{id}", h.withAdminAuth(h.handleUpdateChannel))
 	mux.HandleFunc("DELETE /api/admin/channels/{id}", h.withAdminAuth(h.handleDeleteChannel))
 	mux.HandleFunc("POST /api/admin/channels/{id}/reset-breaker", h.withAdminAuth(h.handleResetChannelBreaker))
@@ -127,6 +129,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/models/register", h.withAdminAuth(h.handleRegisterModel))
 	mux.HandleFunc("GET /api/admin/pricings", h.withAdminAuth(h.handleListPricings))
 	mux.HandleFunc("POST /api/admin/pricings", h.withAdminAuth(h.handleUpsertPricing))
+	mux.HandleFunc("POST /api/admin/pricings/ensure-defaults", h.withAdminAuth(h.handleEnsureDefaultPricings))
 	mux.HandleFunc("DELETE /api/admin/pricings/{id}", h.withAdminAuth(h.handleDeletePricing))
 
 	mux.HandleFunc("GET /api/admin/alerts/rules", h.withAdminAuth(h.handleListAlertRules))
@@ -682,8 +685,19 @@ func (h *Handler) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		extraHeaders = cred.ExtraHeaders
 	}
 
-	if name == "" || baseURL == "" || len(models) == 0 {
-		domain.ErrInvalidRequest("name, base_url, and models are required", nil).WriteJSON(w)
+	status := body.Status
+	if status == 0 {
+		status = domain.ChannelStatusEnabled
+	}
+	if models == nil {
+		models = []string{}
+	}
+	if name == "" || baseURL == "" {
+		domain.ErrInvalidRequest("name and base_url are required", nil).WriteJSON(w)
+		return
+	}
+	if status != domain.ChannelStatusDisabled && len(models) == 0 {
+		domain.ErrInvalidRequest("name, base_url, and models are required (or set status=2 to save as a draft channel)", nil).WriteJSON(w)
 		return
 	}
 	if provider == "" {
@@ -722,7 +736,7 @@ func (h *Handler) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		TierGroups:     cleanStringSlice(body.TierGroups),
 		Priority:       body.Priority,
 		Weight:         body.Weight,
-		Status:         body.Status,
+		Status:         status,
 	}
 	if err := h.channelRepo.Create(r.Context(), ch); err != nil {
 		writeRepoError(w, err)
@@ -835,9 +849,8 @@ func (h *Handler) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Models != nil {
 		cleaned := cleanStringSlice(body.Models)
-		if len(cleaned) == 0 {
-			domain.ErrInvalidRequest("models cannot be empty", nil).WriteJSON(w)
-			return
+		if cleaned == nil {
+			cleaned = []string{}
 		}
 		existing.Models = cleaned
 	}
@@ -855,6 +868,10 @@ func (h *Handler) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Status != nil {
 		existing.Status = *body.Status
+	}
+	if existing.Status == domain.ChannelStatusEnabled && len(existing.Models) == 0 {
+		domain.ErrInvalidRequest("启用状态的渠道至少需要配置一个对外模型，请先拉取/勾选模型或保存为停用草稿", nil).WriteJSON(w)
+		return
 	}
 
 	if err := h.channelRepo.Update(r.Context(), existing); err != nil {

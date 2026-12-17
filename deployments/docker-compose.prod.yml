@@ -1,0 +1,254 @@
+# FluxGate Full Production Stack (Go Gateway + Next.js Console + Caddy + MySQL 8 + Redis 7 + Kafka KRaft)
+# Usage:
+#   1) bash deployments/init-prod-env.sh
+#   2) docker compose --env-file deployments/.env.prod -f deployments/docker-compose.prod.yml up -d --build
+# Optional chaos/demo mock upstream:
+#   docker compose --env-file deployments/.env.prod -f deployments/docker-compose.prod.yml --profile demo up -d
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: fluxgate-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-fluxgate}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}
+      TZ: ${TZ:-Asia/Shanghai}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-authentication-plugin=mysql_native_password
+      - --max-connections=500
+      - --innodb-buffer-pool-size=1G
+    volumes:
+      - mysql_data:/var/lib/mysql
+      # 001_init_schema.sql already consolidates all schema changes through Stage 9A (001-008).
+      - ../migrations/001_init_schema.sql:/docker-entrypoint-initdb.d/001_init_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+    networks:
+      - fluxgate-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  redis:
+    image: redis:7-alpine
+    container_name: fluxgate-redis
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - fluxgate-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  kafka:
+    image: apache/kafka:3.8.0
+    container_name: fluxgate-kafka
+    restart: unless-stopped
+    hostname: kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 4
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:--Xms512m -Xmx1024m}
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:-4L6g3nShT-eMCtK--X86sw}
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 25s
+    networks:
+      - fluxgate-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  kafka-init:
+    image: apache/kafka:3.8.0
+    container_name: fluxgate-kafka-init
+    restart: "no"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      FLUXGATE_KAFKA_USAGE_TOPIC: ${FLUXGATE_KAFKA_USAGE_TOPIC:-fluxgate.usage.events}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+          --create --if-not-exists \
+          --topic "$${FLUXGATE_KAFKA_USAGE_TOPIC}" \
+          --partitions 4 \
+          --replication-factor 1
+    networks:
+      - fluxgate-net
+
+  fluxgate:
+    image: ${FLUXGATE_IMAGE:-fluxgate-server:local}
+    build:
+      context: ..
+      dockerfile: deployments/Dockerfile
+      args:
+        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+    container_name: fluxgate-server
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      FLUXGATE_HOST: "0.0.0.0"
+      FLUXGATE_PORT: "8080"
+      FLUXGATE_MODE: "production"
+      FLUXGATE_ROLE: "all"
+      FLUXGATE_MYSQL_DSN: "root:${MYSQL_ROOT_PASSWORD}@tcp(mysql:3306)/${MYSQL_DATABASE:-fluxgate}?charset=utf8mb4&parseTime=True&loc=Local"
+      FLUXGATE_REDIS_ADDR: "redis:6379"
+      FLUXGATE_REDIS_PASSWORD: "${REDIS_PASSWORD}"
+      FLUXGATE_KAFKA_BROKERS: "${FLUXGATE_KAFKA_BROKERS:-kafka:9092}"
+      FLUXGATE_KAFKA_USAGE_TOPIC: "${FLUXGATE_KAFKA_USAGE_TOPIC:-fluxgate.usage.events}"
+      FLUXGATE_KAFKA_WAL_DIR: "/app/data/wal"
+      FLUXGATE_JWT_SECRET: "${FLUXGATE_JWT_SECRET:?FLUXGATE_JWT_SECRET is required}"
+      FLUXGATE_CHANNEL_AES_KEY_HEX: "${FLUXGATE_CHANNEL_AES_KEY_HEX:?FLUXGATE_CHANNEL_AES_KEY_HEX is required}"
+      FLUXGATE_ADMIN_USERNAME: "${FLUXGATE_ADMIN_USERNAME:-admin}"
+      FLUXGATE_ADMIN_PASSWORD: "${FLUXGATE_ADMIN_PASSWORD:?FLUXGATE_ADMIN_PASSWORD is required}"
+      FLUXGATE_LOG_LEVEL: "${FLUXGATE_LOG_LEVEL:-info}"
+      FLUXGATE_LOG_FORMAT: "${FLUXGATE_LOG_FORMAT:-json}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - fluxgate_wal:/app/data/wal
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/readyz >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    networks:
+      - fluxgate-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  web:
+    image: ${FLUXGATE_WEB_IMAGE:-fluxgate-web:local}
+    build:
+      context: ../web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE: ""
+    container_name: fluxgate-web
+    restart: unless-stopped
+    depends_on:
+      fluxgate:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    networks:
+      - fluxgate-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: fluxgate-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      SITE_ADDRESS: "${SITE_ADDRESS:-:80}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      fluxgate:
+        condition: service_healthy
+      web:
+        condition: service_started
+    networks:
+      - fluxgate-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  mock-upstream:
+    image: ${FLUXGATE_IMAGE:-fluxgate-server:local}
+    profiles: ["demo"]
+    container_name: fluxgate-mock-upstream
+    restart: unless-stopped
+    entrypoint: ["/app/mock-upstream"]
+    command: ["-addr", ":19090", "-ttft-ms", "80", "-tpot-ms", "15", "-tokens", "24"]
+    networks:
+      - fluxgate-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  fluxgate-net:
+    driver: bridge
+
+volumes:
+  mysql_data:
+  redis_data:
+  kafka_data:
+  fluxgate_wal:
+  caddy_data:
+  caddy_config:
