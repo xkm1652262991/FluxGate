@@ -24,3 +24,9 @@
 		reverse_proxy web:3000
 	}
 }
+
+# RecallDeck personal active-recall & mindmap PWA (automatic Let's Encrypt HTTPS)
+recall.35-187-221-22.sslip.io {
+	encode zstd gzip
+	reverse_proxy host.docker.internal:8787
+}
